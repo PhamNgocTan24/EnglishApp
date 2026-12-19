@@ -2,16 +2,20 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookmarkPlus,
   Check,
+  Download,
+  HardDrive,
   Loader2,
   Mic,
   Pause,
   Play,
+  RefreshCw,
   Repeat,
   SkipBack,
   SkipForward,
   Sparkles,
   Square,
   Subtitles,
+  Trash2,
   Volume2,
 } from 'lucide-react';
 import type {
@@ -23,12 +27,16 @@ import type {
   VocabItem,
 } from '../types/learning';
 import { SCENE_IMAGES } from '../data/seedData';
-import {
-  fetchTtsDialogue,
-  lookupWordWithAi,
-  scoreShadowingAttempt,
-} from '../lib/aiApi';
+import { lookupWordWithAi, scoreShadowingAttempt } from '../lib/aiApi';
 import { playEnglishSpeech, stopActiveAudio } from '../lib/audioPlayer';
+import {
+  loadPodcastAudioFromDb,
+  type StoredPodcastMeta,
+} from '../lib/podcastAudioStore';
+import {
+  PODCAST_PRESETS,
+  type PodcastDurationPreset,
+} from '../utils/wavConcat';
 import { scoreShadowAttempt } from '../utils/shadowScoring';
 
 interface ShadowingStudioViewProps {
@@ -36,12 +44,22 @@ interface ShadowingStudioViewProps {
   vocab: VocabItem[];
   initialLessonId?: string | null;
   episodeGenBusy: boolean;
+  episodeGenProgress: string | null;
   episodeGenError: string | null;
+  audioGenLessonId: string | null;
+  audioGenProgress: string | null;
+  audioGenError: string | null;
+  cachedPodcastMeta: Record<string, StoredPodcastMeta>;
+  podcastCacheVersion: number;
   onGenerateEpisode: (params: {
     topic: string;
     level: CefrLevel;
     sceneKey: SceneKey;
+    durationPreset: PodcastDurationPreset;
+    synthesizeAudio: boolean;
   }) => Promise<StudyLesson | null>;
+  onSynthesizePodcast: (lesson: StudyLesson) => Promise<void>;
+  onDeleteCachedPodcast: (lessonId: string) => Promise<void>;
   onClearEpisodeGenError: () => void;
   onSaveWordToVault: (word: {
     term: string;
@@ -57,14 +75,38 @@ interface ShadowingStudioViewProps {
 }
 
 const SPEED_OPTIONS = [0.75, 0.9, 1.0, 1.15];
+const DURATION_OPTIONS: PodcastDurationPreset[] = ['1m', '3m', '5m'];
+
+function formatSecClock(totalSec: number): string {
+  const safe = Math.max(0, Math.round(totalSec));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 KB';
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
 
 export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
   lessons,
   vocab,
   initialLessonId,
   episodeGenBusy,
+  episodeGenProgress,
   episodeGenError,
+  audioGenLessonId,
+  audioGenProgress,
+  audioGenError,
+  cachedPodcastMeta,
+  podcastCacheVersion,
   onGenerateEpisode,
+  onSynthesizePodcast,
+  onDeleteCachedPodcast,
   onClearEpisodeGenError,
   onSaveWordToVault,
 }) => {
@@ -79,10 +121,9 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
   const [loopCurrentLine, setLoopCurrentLine] = useState(false);
   const [shadowCountdown, setShadowCountdown] = useState<number | null>(null);
 
-  // Full multi-speaker audio synthesis state
-  const [fullAudioLoading, setFullAudioLoading] = useState(false);
-  const [fullAudioUrl, setFullAudioUrl] = useState<string | null>(null);
-  const [fullAudioError, setFullAudioError] = useState<string | null>(null);
+  // Persisted offline multi-speaker Podcast audio (loaded automatically from IndexedDB)
+  const [persistedAudioUrl, setPersistedAudioUrl] = useState<string | null>(null);
+  const [persistedAudioMeta, setPersistedAudioMeta] = useState<StoredPodcastMeta | null>(null);
   const fullAudioRef = useRef<HTMLAudioElement | null>(null);
 
   // Tap-to-lookup word (Shadow-to-Deck)
@@ -115,6 +156,8 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
   const [genTopic, setGenTopic] = useState('Thảo luận dự án & thuyết trình');
   const [genLevel, setGenLevel] = useState<CefrLevel>('B1');
   const [genScene, setGenScene] = useState<SceneKey>('office');
+  const [genDuration, setGenDuration] = useState<PodcastDurationPreset>('1m');
+  const [genWithAudio, setGenWithAudio] = useState(true);
 
   const playSessionRef = useRef(0);
 
@@ -137,9 +180,49 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
     [lessons, selectedLessonId],
   );
 
+  // Load persisted Podcast WAV Blob from IndexedDB whenever active lesson or cache updates
+  useEffect(() => {
+    let active = true;
+    let objectUrl: string | null = null;
+    const targetLessonId = currentLesson?.id;
+
+    if (!targetLessonId) {
+      setPersistedAudioUrl(null);
+      setPersistedAudioMeta(null);
+      return;
+    }
+
+    void loadPodcastAudioFromDb(targetLessonId).then((record) => {
+      if (!active) return;
+      if (record && record.blob) {
+        objectUrl = URL.createObjectURL(record.blob);
+        setPersistedAudioUrl(objectUrl);
+        setPersistedAudioMeta({
+          lessonId: record.lessonId,
+          durationSec: record.durationSec,
+          sizeBytes: record.sizeBytes,
+          durationPreset: record.durationPreset,
+          createdAtMs: record.createdAtMs,
+        });
+      } else {
+        setPersistedAudioUrl(null);
+        setPersistedAudioMeta(null);
+      }
+    });
+
+    return () => {
+      active = false;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+  }, [currentLesson?.id, podcastCacheVersion]);
+
   const lines: DialogueLine[] = currentLesson?.dialogueLines || [];
   const currentLine = lines[activeLineIdx] || lines[0] || null;
   const sceneMeta = SCENE_IMAGES[currentLesson?.sceneKey || 'office'] || SCENE_IMAGES.office;
+  const isSynthesizingCurrentLesson =
+    Boolean(currentLesson) && audioGenLessonId === currentLesson.id;
 
   function stopPlayback() {
     playSessionRef.current += 1;
@@ -201,22 +284,9 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
     }
   }
 
-  async function handleGenerateFullDialogueAudio() {
-    if (!currentLesson || lines.length === 0) return;
-    setFullAudioLoading(true);
-    setFullAudioError(null);
-    try {
-      const res = await fetchTtsDialogue({
-        lines: lines.map((l) => ({ speaker: l.speaker, textEn: l.textEn })),
-      });
-      setFullAudioUrl(`data:${res.mimeType || 'audio/wav'};base64,${res.audioBase64}`);
-    } catch (err) {
-      setFullAudioError(
-        err instanceof Error ? err.message : 'Không thể tạo bản audio hội thoại 2 giọng.',
-      );
-    } finally {
-      setFullAudioLoading(false);
-    }
+  function handleGenerateFullDialogueAudio() {
+    if (!currentLesson || lines.length === 0 || audioGenLessonId) return;
+    void onSynthesizePodcast(currentLesson);
   }
 
   async function handleTapWord(rawWord: string) {
@@ -377,11 +447,12 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
       topic: genTopic.trim() || 'Workplace & Daily English',
       level: genLevel,
       sceneKey: genScene,
+      durationPreset: genDuration,
+      synthesizeAudio: genWithAudio,
     });
     if (created) {
       setSelectedLessonId(created.id);
       setActiveLineIdx(0);
-      setFullAudioUrl(null);
       setShowGenerator(false);
     }
   }
@@ -422,16 +493,19 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
         </button>
       </div>
 
-      {/* Optional AI Episode Generator Drawer */}
+      {/* Optional AI Episode & Server-Owned Podcast Generator Drawer */}
       {showGenerator && (
         <form
           onSubmit={handleGenerateEpisode}
-          className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+          className="bg-white border border-slate-200 rounded-xl p-6 space-y-5"
         >
-          <div className="flex items-baseline justify-between gap-4">
+          <div className="space-y-1">
             <h2 className="font-display text-base font-semibold text-slate-950">
-              Tạo bài nghe & Shadowing mới từ {Math.min(8, vocab.length)} từ vựng gần nhất của bạn
+              AI trên máy chủ tự viết kịch bản & thu âm Podcast từ {Math.min(10, vocab.length)} từ vựng gần nhất
             </h2>
+            <p className="text-xs text-slate-500">
+              Toàn bộ kịch bản và ghép giọng Alex + Maya được xử lý trực tiếp trên server, sau đó lưu tự động vào bộ nhớ máy để bạn nghe lại sau khi F5.
+            </p>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
@@ -482,13 +556,71 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
             </div>
           </div>
 
+          {/* Podcast Duration Selector (1m / 3m / 5m) */}
+          <div className="space-y-2">
+            <span className="block text-xs font-medium text-slate-700">
+              Thời lượng Podcast 2 giọng AI
+            </span>
+            <div
+              role="radiogroup"
+              aria-label="Chọn thời lượng Podcast"
+              className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+            >
+              {DURATION_OPTIONS.map((presetKey) => {
+                const cfg = PODCAST_PRESETS[presetKey];
+                const selected = genDuration === presetKey;
+                return (
+                  <button
+                    key={presetKey}
+                    type="button"
+                    role="radio"
+                    aria-checked={selected}
+                    onClick={() => setGenDuration(presetKey)}
+                    className={`text-left px-3.5 py-2.5 rounded-lg border transition-colors ${
+                      selected
+                        ? 'bg-sky-50 border-sky-600 text-slate-950'
+                        : 'bg-slate-50 border-slate-200 text-slate-700 hover:bg-white'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold">{cfg.labelVi}</p>
+                    <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                      {cfg.targetLines} lượt thoại · tự động chia đoạn nối mượt
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={genWithAudio}
+              onChange={(e) => setGenWithAudio(e.target.checked)}
+              className="w-4 h-4 rounded border-slate-300 text-sky-600 focus:ring-sky-600"
+            />
+            <span>
+              Thu âm luôn Podcast 2 giọng AI trên server (tự lưu vào bộ nhớ máy, F5 không bị mất)
+            </span>
+          </label>
+
+          {episodeGenBusy && episodeGenProgress && (
+            <div
+              role="status"
+              className="px-3.5 py-2.5 bg-sky-50 border border-sky-200 rounded-lg flex items-center gap-2.5 text-xs text-sky-900"
+            >
+              <Loader2 className="w-4 h-4 text-sky-600 animate-spin shrink-0" />
+              <span className="font-medium">{episodeGenProgress}</span>
+            </div>
+          )}
+
           {episodeGenError && (
             <p className="text-xs font-medium text-rose-700">{episodeGenError}</p>
           )}
 
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
             <p className="text-xs text-slate-500">
-              AI chạy ngầm khi tạo bài — bạn cứ chuyển tab khác thoải mái, bài xong sẽ tự lưu.
+              Tác vụ chạy ngầm trên server — bạn chuyển sang tab SRS hay Luyện tập vẫn không bị hủy.
             </p>
             <div className="flex items-center justify-end gap-3 shrink-0">
               <button
@@ -504,15 +636,17 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
               <button
                 type="submit"
                 disabled={episodeGenBusy}
-                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors disabled:opacity-60"
+                className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors disabled:opacity-60 whitespace-nowrap"
               >
                 {episodeGenBusy ? (
                   <>
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    AI đang viết kịch bản...
+                    Đang tạo Podcast trên server...
                   </>
+                ) : genWithAudio ? (
+                  `Tạo tập Podcast ${PODCAST_PRESETS[genDuration].approxMinutesLabel}`
                 ) : (
-                  'Tạo bài Shadowing ngay'
+                  'Chỉ tạo kịch bản thoại'
                 )}
               </button>
             </div>
@@ -722,38 +856,91 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                   </button>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={handleGenerateFullDialogueAudio}
-                  disabled={fullAudioLoading}
-                  className="inline-flex items-center gap-1.5 font-semibold text-slate-800 hover:text-sky-700 whitespace-nowrap"
-                >
-                  {fullAudioLoading ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      Đang tạo Podcast 2 giọng...
-                    </>
-                  ) : (
-                    <>
-                      <Volume2 className="w-3.5 h-3.5" />
-                      Tạo bản nghe liên tục 2 giọng AI
-                    </>
-                  )}
-                </button>
+                {!persistedAudioUrl && (
+                  <button
+                    type="button"
+                    onClick={handleGenerateFullDialogueAudio}
+                    disabled={Boolean(audioGenLessonId)}
+                    className="inline-flex items-center gap-1.5 font-semibold text-slate-800 hover:text-sky-700 whitespace-nowrap disabled:opacity-50"
+                  >
+                    {isSynthesizingCurrentLesson ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" />
+                        Đang thu Podcast 2 giọng...
+                      </>
+                    ) : (
+                      <>
+                        <Volume2 className="w-3.5 h-3.5" />
+                        Thu & lưu Podcast 2 giọng AI
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
 
-              {fullAudioUrl && (
-                <div className="pt-2">
+              {isSynthesizingCurrentLesson && audioGenProgress && (
+                <div
+                  role="status"
+                  className="px-3.5 py-2.5 bg-sky-50 border border-sky-200 rounded-lg flex items-center gap-2 text-xs text-sky-900"
+                >
+                  <Loader2 className="w-3.5 h-3.5 text-sky-600 animate-spin shrink-0" />
+                  <span>{audioGenProgress}</span>
+                </div>
+              )}
+
+              {persistedAudioUrl && (
+                <div className="pt-3 border-t border-slate-100 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="inline-flex items-center gap-1.5 text-emerald-800 font-medium tabular-nums">
+                      <HardDrive className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        Đã lưu trên máy (F5 không mất)
+                        {persistedAudioMeta
+                          ? ` · ${formatSecClock(persistedAudioMeta.durationSec)} · ${formatByteSize(persistedAudioMeta.sizeBytes)}`
+                          : ''}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-3">
+                      <a
+                        href={persistedAudioUrl}
+                        download={`${currentLesson.id}.wav`}
+                        className="inline-flex items-center gap-1 font-medium text-sky-700 hover:underline whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        Tải file .wav
+                      </a>
+                      <button
+                        type="button"
+                        onClick={handleGenerateFullDialogueAudio}
+                        disabled={Boolean(audioGenLessonId)}
+                        className="inline-flex items-center gap-1 font-medium text-slate-600 hover:text-slate-900 disabled:opacity-40 whitespace-nowrap"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Thu lại
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onDeleteCachedPodcast(currentLesson.id)}
+                        className="inline-flex items-center gap-1 font-medium text-slate-500 hover:text-rose-700 whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Xóa bản lưu
+                      </button>
+                    </div>
+                  </div>
+
                   <audio
                     ref={fullAudioRef}
                     controls
-                    src={fullAudioUrl}
+                    src={persistedAudioUrl}
                     className="w-full h-10"
                   />
                 </div>
               )}
-              {fullAudioError && (
-                <p className="text-xs text-amber-800">{fullAudioError}</p>
+
+              {audioGenError && (
+                <p className="text-xs text-amber-800">{audioGenError}</p>
               )}
             </div>
           </section>
@@ -979,7 +1166,7 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                         {line.speaker}
                       </span>
                       <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                        0:{String(line.startSec).padStart(2, '0')}
+                        {formatSecClock(line.startSec)}
                       </span>
                     </div>
                     <p
@@ -1006,6 +1193,7 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
             <div className="divide-y divide-slate-100">
               {lessons.map((lesson) => {
                 const isSelected = lesson.id === currentLesson.id;
+                const cached = cachedPodcastMeta[lesson.id];
                 return (
                   <button
                     key={lesson.id}
@@ -1014,7 +1202,6 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                       stopPlayback();
                       setSelectedLessonId(lesson.id);
                       setActiveLineIdx(0);
-                      setFullAudioUrl(null);
                       setShadowReport(null);
                     }}
                     className={`w-full text-left py-3 px-2.5 rounded-lg transition-colors ${
@@ -1024,8 +1211,14 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                     <p className="text-sm font-semibold text-slate-900">
                       {lesson.title}
                     </p>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      {lesson.level} · {lesson.topic} · {lesson.targetTerms.length} từ mục tiêu
+                    <p className="text-xs text-slate-500 mt-0.5 tabular-nums">
+                      {lesson.level} · {lesson.topic} · {lesson.dialogueLines.length} câu
+                      {cached ? (
+                        <span className="text-emerald-700 font-medium">
+                          {' '}
+                          · Đã lưu Podcast ({formatSecClock(cached.durationSec)})
+                        </span>
+                      ) : null}
                     </p>
                   </button>
                 );

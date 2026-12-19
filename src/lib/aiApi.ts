@@ -5,6 +5,33 @@ import type {
   SceneKey,
   ShadowScoreReport,
 } from '../types/learning';
+import type { PodcastDurationPreset } from '../utils/wavConcat';
+
+export interface AiJobProgress {
+  stage: 'script' | 'audio';
+  message: string;
+  completedSteps?: number;
+  totalSteps?: number;
+}
+
+export interface PodcastAudioResult {
+  audioId: string;
+  audioUrl: string;
+  mimeType: string;
+  durationSec: number;
+  sizeBytes: number;
+}
+
+export interface GeneratedLessonPayload {
+  title: string;
+  topic: string;
+  level: CefrLevel;
+  sceneKey: SceneKey;
+  summaryVi: string;
+  grammarNotes: string[];
+  targetTerms: string[];
+  dialogueLines: DialogueLine[];
+}
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -52,12 +79,19 @@ async function postJson<T>(url: string, body: unknown, retryOnGatewayError = tru
 
 /**
  * Starts a short-lived server background job (202 Accepted) and polls every 900ms.
- * Prevents Cloud Run / reverse-proxy 30s 502 Gateway Timeouts on heavy OCR or generation jobs.
+ * Prevents Cloud Run / reverse-proxy 30s 502 Gateway Timeouts on heavy OCR, script, or multi-minute podcast jobs.
  */
-async function runAsyncAiJob<T>(startUrl: string, body: unknown): Promise<T> {
+async function runAsyncAiJob<T>(
+  startUrl: string,
+  body: unknown,
+  options?: {
+    onProgress?: (progress: AiJobProgress) => void;
+    maxPolls?: number;
+  },
+): Promise<T> {
   const started = await postJson<{ jobId: string; status: string }>(startUrl, body, true);
   const jobId = started.jobId;
-  const maxPolls = 90; // up to ~80s total across short <50ms poll requests
+  const maxPolls = options?.maxPolls ?? 90;
   let consecutiveNetworkErrors = 0;
 
   for (let i = 0; i < maxPolls; i++) {
@@ -69,7 +103,7 @@ async function runAsyncAiJob<T>(startUrl: string, body: unknown): Promise<T> {
       });
       if (res.status === 502 || res.status === 503 || res.status === 504) {
         consecutiveNetworkErrors += 1;
-        if (consecutiveNetworkErrors > 5) {
+        if (consecutiveNetworkErrors > 6) {
           throw new Error('Máy chủ AI đang quá tải tạm thời. Vui lòng thử lại sau vài giây.');
         }
         continue;
@@ -79,6 +113,9 @@ async function runAsyncAiJob<T>(startUrl: string, body: unknown): Promise<T> {
         throw new Error(data.error || `Lỗi kiểm tra tiến trình (${res.status})`);
       }
       consecutiveNetworkErrors = 0;
+      if (data.progress && options?.onProgress) {
+        options.onProgress(data.progress as AiJobProgress);
+      }
       if (data.status === 'done') {
         return data.result as T;
       }
@@ -88,7 +125,7 @@ async function runAsyncAiJob<T>(startUrl: string, body: unknown): Promise<T> {
     } catch (err) {
       if (err instanceof TypeError) {
         consecutiveNetworkErrors += 1;
-        if (consecutiveNetworkErrors > 5) {
+        if (consecutiveNetworkErrors > 6) {
           throw new Error('Mất kết nối mạng khi đang chờ AI xử lý.');
         }
         continue;
@@ -96,7 +133,7 @@ async function runAsyncAiJob<T>(startUrl: string, body: unknown): Promise<T> {
       throw err;
     }
   }
-  throw new Error('Yêu cầu AI mất quá lâu. Vui lòng thử lại hoặc dùng tab Nhập nhanh bằng tay.');
+  throw new Error('Yêu cầu AI mất quá lâu. Vui lòng thử lại sau vài giây.');
 }
 
 export function scanWhiteboardImage(payload: {
@@ -119,17 +156,59 @@ export function generateAiLesson(payload: {
   topic?: string;
   level?: CefrLevel;
   sceneKey?: SceneKey;
-}): Promise<{
-  title: string;
-  topic: string;
-  level: CefrLevel;
-  sceneKey: SceneKey;
-  summaryVi: string;
-  grammarNotes: string[];
-  targetTerms: string[];
-  dialogueLines: DialogueLine[];
+  durationPreset?: PodcastDurationPreset;
+}): Promise<GeneratedLessonPayload> {
+  return runAsyncAiJob<GeneratedLessonPayload>('/api/ai/jobs/generate-lesson', payload, {
+    maxPolls: 120,
+  });
+}
+
+/**
+ * Server-owned end-to-end Podcast pipeline:
+ * The server AI writes the script (1m / 3m / 5m) AND voices all segments directly on the server,
+ * then streams the merged WAV binary back for persistent IndexedDB storage.
+ */
+export function createPodcastOnServer(
+  payload: {
+    vocabTerms: Array<{ term: string; meaningVi?: string }>;
+    topic?: string;
+    level?: CefrLevel;
+    sceneKey?: SceneKey;
+    durationPreset: PodcastDurationPreset;
+    synthesizeAudio?: boolean;
+  },
+  onProgress?: (progress: AiJobProgress) => void,
+): Promise<{
+  lesson: GeneratedLessonPayload;
+  audio: PodcastAudioResult | null;
 }> {
-  return runAsyncAiJob('/api/ai/jobs/generate-lesson', payload);
+  return runAsyncAiJob('/api/ai/jobs/create-podcast', payload, {
+    onProgress,
+    maxPolls: 240,
+  });
+}
+
+/**
+ * Non-blocking chunked audio synthesis for an existing episode (up to 24 dialogue turns).
+ */
+export function synthesizePodcastAudioJob(
+  payload: {
+    lines: Array<{ speaker: string; textEn: string }>;
+  },
+  onProgress?: (progress: AiJobProgress) => void,
+): Promise<PodcastAudioResult> {
+  return runAsyncAiJob<PodcastAudioResult>('/api/ai/jobs/tts-dialogue', payload, {
+    onProgress,
+    maxPolls: 220,
+  });
+}
+
+export async function fetchPodcastAudioBlob(audioUrl: string): Promise<Blob> {
+  const res = await fetch(audioUrl, { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error('Không thể tải file âm thanh Podcast từ máy chủ.');
+  }
+  return res.blob();
 }
 
 export function fetchTtsWord(payload: {

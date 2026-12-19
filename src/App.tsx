@@ -13,10 +13,20 @@ import {
   updateVocabSrsInCloud,
 } from './lib/storageService';
 import {
+  createPodcastOnServer,
   enrichManualVocab,
+  fetchPodcastAudioBlob,
   generateAiLesson,
   scanWhiteboardImage,
+  synthesizePodcastAudioJob,
 } from './lib/aiApi';
+import {
+  deletePodcastAudioFromDb,
+  listCachedPodcastLessonIds,
+  savePodcastAudioToDb,
+  type StoredPodcastMeta,
+} from './lib/podcastAudioStore';
+import type { PodcastDurationPreset } from './utils/wavConcat';
 import {
   calculateNextReview,
   getDueVocab,
@@ -79,9 +89,19 @@ function BoardLingoApp() {
   const scannerStateRef = useRef<ScannerWorkspaceState>(INITIAL_SCANNER_STATE);
   scannerStateRef.current = scannerState;
 
-  // Lifted Shadowing AI Episode generator state
+  // Lifted Shadowing AI Episode & Podcast generator state (survives tab switches)
   const [episodeGenBusy, setEpisodeGenBusy] = useState(false);
+  const [episodeGenProgress, setEpisodeGenProgress] = useState<string | null>(null);
   const [episodeGenError, setEpisodeGenError] = useState<string | null>(null);
+
+  // Lifted on-demand Podcast synthesis state for existing episodes
+  const [audioGenLessonId, setAudioGenLessonId] = useState<string | null>(null);
+  const [audioGenProgress, setAudioGenProgress] = useState<string | null>(null);
+  const [audioGenError, setAudioGenError] = useState<string | null>(null);
+
+  // Persistent offline Podcast cache metadata (backed by browser IndexedDB)
+  const [cachedPodcastMeta, setCachedPodcastMeta] = useState<Record<string, StoredPodcastMeta>>({});
+  const [podcastCacheVersion, setPodcastCacheVersion] = useState(0);
 
   // Persistent completion notification when a background AI job finishes while user is on another tab
   const [bgNotice, setBgNotice] = useState<BackgroundCompletionNotice | null>(null);
@@ -89,6 +109,19 @@ function BoardLingoApp() {
   useEffect(() => {
     activeTabRef.current = activeTab;
   }, [activeTab]);
+
+  // Load persisted Podcast audio index from IndexedDB once on mount
+  useEffect(() => {
+    let active = true;
+    void listCachedPodcastLessonIds().then((meta) => {
+      if (active) {
+        setCachedPodcastMeta(meta);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   // Persist guest mode changes automatically
   useEffect(() => {
@@ -636,11 +669,13 @@ function BoardLingoApp() {
     }
   }
 
-  // Background-safe Shadowing AI Episode Generator
+  // Background-safe Server-Owned Podcast Generator (AI writes script & voices directly on server -> saved to IndexedDB)
   async function handleGenerateShadowingEpisode(params: {
     topic: string;
     level: CefrLevel;
     sceneKey: SceneKey;
+    durationPreset: PodcastDurationPreset;
+    synthesizeAudio: boolean;
   }): Promise<StudyLesson | null> {
     if (vocab.length === 0) {
       setEpisodeGenError('Kho từ vựng đang trống. Hãy quét ảnh bảng hoặc thêm từ trước.');
@@ -648,18 +683,29 @@ function BoardLingoApp() {
     }
 
     setEpisodeGenBusy(true);
+    setEpisodeGenProgress('AI trên máy chủ đang khởi tạo kịch bản Podcast...');
     setEpisodeGenError(null);
     try {
-      const terms = vocab.slice(0, 8).map((v) => ({
+      const terms = vocab.slice(0, 10).map((v) => ({
         term: v.term,
         meaningVi: v.meaningVi,
       }));
-      const created = await generateAiLesson({
-        vocabTerms: terms,
-        topic: params.topic,
-        level: params.level,
-        sceneKey: params.sceneKey,
-      });
+
+      const result = await createPodcastOnServer(
+        {
+          vocabTerms: terms,
+          topic: params.topic,
+          level: params.level,
+          sceneKey: params.sceneKey,
+          durationPreset: params.durationPreset,
+          synthesizeAudio: params.synthesizeAudio,
+        },
+        (progress) => {
+          setEpisodeGenProgress(progress.message);
+        },
+      );
+
+      const created = result.lesson;
       const uid = user?.uid || 'guest';
       const nowMs = Date.now();
       const newLesson: StudyLesson = {
@@ -677,16 +723,50 @@ function BoardLingoApp() {
         createdAtMs: nowMs,
         updatedAtMs: nowMs,
       };
+
       setLessons((prev) => [newLesson, ...prev]);
       setFocusedLessonId(newLesson.id);
       if (user) {
         await saveLessonToCloud(user.uid, newLesson);
       }
 
+      let audioSaved = false;
+      if (result.audio?.audioUrl) {
+        try {
+          setEpisodeGenProgress('Đang lưu file Podcast vào bộ nhớ máy để nghe lại sau khi F5...');
+          const blob = await fetchPodcastAudioBlob(result.audio.audioUrl);
+          await savePodcastAudioToDb({
+            lessonId: newLesson.id,
+            blob,
+            mimeType: result.audio.mimeType || 'audio/wav',
+            durationSec: result.audio.durationSec,
+            sizeBytes: blob.size || result.audio.sizeBytes,
+            durationPreset: params.durationPreset,
+            createdAtMs: nowMs,
+          });
+          setCachedPodcastMeta((prev) => ({
+            ...prev,
+            [newLesson.id]: {
+              lessonId: newLesson.id,
+              durationSec: result.audio!.durationSec,
+              sizeBytes: blob.size || result.audio!.sizeBytes,
+              durationPreset: params.durationPreset,
+              createdAtMs: nowMs,
+            },
+          }));
+          setPodcastCacheVersion((v) => v + 1);
+          audioSaved = true;
+        } catch {
+          // Script is still saved cleanly; user can synthesize audio later
+        }
+      }
+
       if (activeTabRef.current !== 'shadowing') {
         setBgNotice({
           id: `ep-${nowMs}`,
-          message: `Đã tạo xong tập Shadowing mới: "${newLesson.title}".`,
+          message: audioSaved
+            ? `Đã tạo xong tập Podcast & lưu âm thanh vào máy: "${newLesson.title}".`
+            : `Đã tạo xong tập Shadowing mới: "${newLesson.title}".`,
           targetTab: 'shadowing',
           actionLabel: 'Mở nghe ngay',
           lessonId: newLesson.id,
@@ -700,7 +780,80 @@ function BoardLingoApp() {
       return null;
     } finally {
       setEpisodeGenBusy(false);
+      setEpisodeGenProgress(null);
     }
+  }
+
+  // Background-safe Chunked Podcast Audio Synthesis for any existing episode (persists in IndexedDB)
+  async function handleSynthesizeExistingPodcast(lesson: StudyLesson) {
+    if (!lesson || lesson.dialogueLines.length === 0) return;
+    setAudioGenLessonId(lesson.id);
+    setAudioGenProgress('AI trên máy chủ đang bắt đầu thu âm 2 giọng Podcast...');
+    setAudioGenError(null);
+
+    try {
+      const audio = await synthesizePodcastAudioJob(
+        {
+          lines: lesson.dialogueLines.map((l) => ({
+            speaker: l.speaker,
+            textEn: l.textEn,
+          })),
+        },
+        (progress) => {
+          setAudioGenProgress(progress.message);
+        },
+      );
+
+      setAudioGenProgress('Đang lưu file Podcast vào bộ nhớ máy để nghe lại lâu dài...');
+      const blob = await fetchPodcastAudioBlob(audio.audioUrl);
+      const nowMs = Date.now();
+      await savePodcastAudioToDb({
+        lessonId: lesson.id,
+        blob,
+        mimeType: audio.mimeType || 'audio/wav',
+        durationSec: audio.durationSec,
+        sizeBytes: blob.size || audio.sizeBytes,
+        createdAtMs: nowMs,
+      });
+
+      setCachedPodcastMeta((prev) => ({
+        ...prev,
+        [lesson.id]: {
+          lessonId: lesson.id,
+          durationSec: audio.durationSec,
+          sizeBytes: blob.size || audio.sizeBytes,
+          createdAtMs: nowMs,
+        },
+      }));
+      setPodcastCacheVersion((v) => v + 1);
+
+      if (activeTabRef.current !== 'shadowing') {
+        setBgNotice({
+          id: `pod-${nowMs}`,
+          message: `Đã thu xong & lưu Podcast 2 giọng cho bài "${lesson.title}".`,
+          targetTab: 'shadowing',
+          actionLabel: 'Mở nghe Podcast',
+          lessonId: lesson.id,
+        });
+      }
+    } catch (err) {
+      setAudioGenError(
+        err instanceof Error ? err.message : 'Không thể tạo bản audio Podcast 2 giọng.',
+      );
+    } finally {
+      setAudioGenLessonId(null);
+      setAudioGenProgress(null);
+    }
+  }
+
+  async function handleDeleteCachedPodcast(lessonId: string) {
+    await deletePodcastAudioFromDb(lessonId);
+    setCachedPodcastMeta((prev) => {
+      const next = { ...prev };
+      delete next[lessonId];
+      return next;
+    });
+    setPodcastCacheVersion((v) => v + 1);
   }
 
   async function handleSaveShadowWordToVault(word: {
@@ -753,7 +906,8 @@ function BoardLingoApp() {
 
   const showScanRunningBanner =
     (scannerState.scanBusy || scannerState.savingBusy) && activeTab !== 'scan';
-  const showEpisodeRunningBanner = episodeGenBusy && activeTab !== 'shadowing';
+  const showEpisodeRunningBanner =
+    (episodeGenBusy || Boolean(audioGenLessonId)) && activeTab !== 'shadowing';
 
   return (
     <div className="min-h-screen bg-[#F6F7F9] text-slate-900 flex flex-col">
@@ -812,7 +966,9 @@ function BoardLingoApp() {
               <div className="flex items-center gap-2 text-slate-800">
                 <Loader2 className="w-4 h-4 text-sky-600 animate-spin shrink-0" />
                 <span>
-                  AI đang viết kịch bản Shadowing mới chạy ngầm — bạn cứ ôn tập tiếp, bài xong sẽ tự lưu.
+                  {episodeGenProgress ||
+                    audioGenProgress ||
+                    'AI trên máy chủ đang xử lý Podcast 2 giọng chạy ngầm — xong sẽ tự lưu vào máy.'}
                 </span>
               </div>
               <button
@@ -901,8 +1057,16 @@ function BoardLingoApp() {
             vocab={vocab}
             initialLessonId={focusedLessonId}
             episodeGenBusy={episodeGenBusy}
+            episodeGenProgress={episodeGenProgress}
             episodeGenError={episodeGenError}
+            audioGenLessonId={audioGenLessonId}
+            audioGenProgress={audioGenProgress}
+            audioGenError={audioGenError}
+            cachedPodcastMeta={cachedPodcastMeta}
+            podcastCacheVersion={podcastCacheVersion}
             onGenerateEpisode={handleGenerateShadowingEpisode}
+            onSynthesizePodcast={handleSynthesizeExistingPodcast}
+            onDeleteCachedPodcast={handleDeleteCachedPodcast}
             onClearEpisodeGenError={() => setEpisodeGenError(null)}
             onSaveWordToVault={handleSaveShadowWordToVault}
           />

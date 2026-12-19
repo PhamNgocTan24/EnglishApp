@@ -5,6 +5,11 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { scoreShadowAttempt } from './src/utils/shadowScoring.ts';
+import {
+  chunkDialogueForTts,
+  concatenateWavBuffers,
+  resolvePodcastPreset,
+} from './src/utils/wavConcat.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -254,9 +259,17 @@ async function startServer() {
   });
 
   // Lightweight in-memory background AI job store (eliminates proxy 502/504 timeouts on long AI calls)
+  interface AiJobProgress {
+    stage: 'script' | 'audio';
+    message: string;
+    completedSteps?: number;
+    totalSteps?: number;
+  }
+
   interface AiJobRecord {
     id: string;
     status: 'running' | 'done' | 'error';
+    progress?: AiJobProgress;
     result?: unknown;
     error?: string;
     errorStatus?: number;
@@ -264,19 +277,49 @@ async function startServer() {
   }
   const aiJobs = new Map<string, AiJobRecord>();
 
+  // Server-side temporary binary cache for generated podcast WAVs (streamed cleanly via HTTP binary instead of bloated JSON base64)
+  interface CachedAudioEntry {
+    wav: Buffer;
+    mimeType: string;
+    durationSec: number;
+    createdAtMs: number;
+  }
+  const podcastAudioCache = new Map<string, CachedAudioEntry>();
+
   function pruneOldJobs() {
-    const cutoff = Date.now() - 15 * 60 * 1000;
+    const cutoff = Date.now() - 25 * 60 * 1000;
     for (const [id, job] of aiJobs.entries()) {
       if (job.createdAtMs < cutoff) aiJobs.delete(id);
     }
+    for (const [id, audio] of podcastAudioCache.entries()) {
+      if (audio.createdAtMs < cutoff) podcastAudioCache.delete(id);
+    }
+    // Keep cache bounded to 20 most recent podcast audio files in memory
+    if (podcastAudioCache.size > 20) {
+      const oldest = [...podcastAudioCache.entries()]
+        .sort((a, b) => a[1].createdAtMs - b[1].createdAtMs)
+        .slice(0, podcastAudioCache.size - 20);
+      for (const [id] of oldest) podcastAudioCache.delete(id);
+    }
   }
 
-  function createBackgroundJob(worker: () => Promise<unknown>): AiJobRecord {
+  function createBackgroundJob(
+    worker: (setProgress: (p: AiJobProgress) => void) => Promise<unknown>,
+    initialProgress?: AiJobProgress,
+  ): AiJobRecord {
     pruneOldJobs();
     const id = `job-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const record: AiJobRecord = { id, status: 'running', createdAtMs: Date.now() };
+    const record: AiJobRecord = {
+      id,
+      status: 'running',
+      progress: initialProgress,
+      createdAtMs: Date.now(),
+    };
     aiJobs.set(id, record);
-    worker()
+    const setProgress = (p: AiJobProgress) => {
+      record.progress = p;
+    };
+    worker(setProgress)
       .then((result) => {
         record.status = 'done';
         record.result = result;
@@ -402,13 +445,29 @@ Hãy bổ sung đầy đủ thông tin học thuật chuẩn xác cho TẤT CẢ
     return JSON.parse(rawJson);
   }
 
-  async function executeGenerateLesson(body: {
-    vocabTerms?: Array<{ term: string; meaningVi?: string }>;
-    topic?: string;
-    level?: string;
-    sceneKey?: string;
-  }) {
-    const { vocabTerms, topic, level, sceneKey } = body;
+  const DIALOGUE_LINE_SCHEMA = {
+    type: 'object',
+    properties: {
+      speaker: { type: 'string', enum: ['Alex', 'Maya'] },
+      textEn: { type: 'string' },
+      textVi: { type: 'string' },
+      ipaFocus: { type: 'string' },
+      durationSec: { type: 'number' },
+    },
+    required: ['speaker', 'textEn', 'textVi', 'ipaFocus', 'durationSec'],
+  };
+
+  async function executeGenerateLesson(
+    body: {
+      vocabTerms?: Array<{ term: string; meaningVi?: string }>;
+      topic?: string;
+      level?: string;
+      sceneKey?: string;
+      durationPreset?: string;
+    },
+    onProgress?: (p: AiJobProgress) => void,
+  ) {
+    const { vocabTerms, topic, level, sceneKey, durationPreset } = body;
     if (!Array.isArray(vocabTerms) || vocabTerms.length === 0) {
       throw Object.assign(
         new Error('Cần ít nhất 1 từ vựng để tạo bài hội thoại & shadowing.'),
@@ -416,29 +475,39 @@ Hãy bổ sung đầy đủ thông tin học thuật chuẩn xác cho TẤT CẢ
       );
     }
 
+    const presetCfg = resolvePodcastPreset(durationPreset);
     const termList = vocabTerms
-      .slice(0, 12)
+      .slice(0, 14)
       .map((v) => `${v.term}${v.meaningVi ? ` (${v.meaningVi})` : ''}`)
       .join(', ');
 
-    const prompt = `Tạo một bài hội thoại luyện nghe & Shadowing tiếng Anh tự nhiên giữa 2 nhân vật tên "Alex" và "Maya".
+    const [minWords, maxWords] = presetCfg.wordsPerLineRange;
+    const isTwoPartScript = presetCfg.targetLines >= 20;
+    const firstPartCount = isTwoPartScript ? 12 : presetCfg.targetLines;
+
+    onProgress?.({
+      stage: 'script',
+      message: isTwoPartScript
+        ? `AI đang viết kịch bản Podcast ${presetCfg.approxMinutesLabel} (Phần 1/2)...`
+        : `AI đang viết kịch bản Podcast ${presetCfg.approxMinutesLabel} (${presetCfg.targetLines} lượt thoại)...`,
+      completedSteps: 0,
+      totalSteps: isTwoPartScript ? 2 : 1,
+    });
+
+    const promptPart1 = `Tạo một bài Podcast hội thoại tiếng Anh tự nhiên giữa 2 host "Alex" và "Maya" cho người học Việt Nam.
 Chủ đề: ${topic || 'Giao tiếp thực tế'}
 Trình độ CEFR: ${level || 'B1'}
+Thời lượng mục tiêu: ${presetCfg.approxMinutesLabel}${isTwoPartScript ? ' (Phần 1/2: Mở đầu, dẫn dắt câu chuyện và thảo luận ý chính)' : ''}.
 Bắt buộc lồng ghép tự nhiên các từ vựng sau vào hội thoại: ${termList}.
 
 Yêu cầu:
-- Tạo đúng 8 lượt thoại ngắn gọn, tự nhiên như người bản ngữ nói chuyện (mỗi câu 10-22 từ, dễ thực hành Shadowing).
-- Xen kẽ Alex và Maya.
-- Với mỗi lượt thoại, cung cấp:
-  - speaker: "Alex" hoặc "Maya"
-  - textEn: câu tiếng Anh tự nhiên
-  - textVi: bản dịch tiếng Việt tự nhiên
-  - ipaFocus: 1 cụm từ quan trọng trong câu kèm phiên âm IPA (ví dụ: "meet the deadline /miːt ðə ˈded.laɪn/")
-  - durationSec: thời lượng nói ước tính bằng số giây (từ 3 đến 7).
-- Cung cấp title (tiếng Anh ngắn gọn), summaryVi (tóm tắt tiếng Việt 1-2 câu), grammarNotes (2-3 cấu trúc hay trong bài).`;
+- BẮT BUỘC mọi phần tiếng Việt (textVi, summaryVi, grammarNotes) viết tiếng Việt có ĐẦY ĐỦ dấu thanh chuẩn UTF-8.
+- Tạo đúng ${firstPartCount} lượt thoại tự nhiên như Podcast bản ngữ (mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh, có phản ứng tự nhiên xen kẽ giữa Alex và Maya).
+- Với mỗi lượt thoại cung cấp: speaker ("Alex" hoặc "Maya"), textEn, textVi, ipaFocus (1 cụm từ quan trọng kèm IPA), durationSec (số giây ước tính khoảng ${Math.max(4, presetCfg.defaultLineDurationSec - 3)}–${presetCfg.defaultLineDurationSec + 4}).
+- Cung cấp title (tiếng Anh ngắn gọn), summaryVi (tóm tắt tiếng Việt 1–2 câu), grammarNotes (2–3 cấu trúc hay trong bài).`;
 
-    const interaction = await createTextInteractionResilient({
-      input: prompt,
+    const interaction1 = await createTextInteractionResilient({
+      input: promptPart1,
       thinking_level: 'low',
       response_format: {
         type: 'text',
@@ -454,17 +523,7 @@ Yêu cầu:
             grammarNotes: { type: 'array', items: { type: 'string' } },
             dialogueLines: {
               type: 'array',
-              items: {
-                type: 'object',
-                properties: {
-                  speaker: { type: 'string', enum: ['Alex', 'Maya'] },
-                  textEn: { type: 'string' },
-                  textVi: { type: 'string' },
-                  ipaFocus: { type: 'string' },
-                  durationSec: { type: 'number' },
-                },
-                required: ['speaker', 'textEn', 'textVi', 'ipaFocus', 'durationSec'],
-              },
+              items: DIALOGUE_LINE_SCHEMA,
             },
           },
           required: ['title', 'topic', 'level', 'sceneKey', 'summaryVi', 'grammarNotes', 'dialogueLines'],
@@ -472,39 +531,100 @@ Yêu cầu:
       },
     });
 
-    const rawJson = interaction.output_text?.trim();
-    if (!rawJson) {
-      throw new Error('Không thể tạo hội thoại từ AI.');
+    const rawJson1 = interaction1.output_text?.trim();
+    if (!rawJson1) {
+      throw new Error('Không thể tạo kịch bản hội thoại từ AI.');
     }
 
-    const data = JSON.parse(rawJson);
+    const data = JSON.parse(rawJson1);
+    type RawDialogueLine = {
+      speaker: 'Alex' | 'Maya';
+      textEn: string;
+      textVi: string;
+      ipaFocus: string;
+      durationSec?: number;
+    };
+    let allRawLines: RawDialogueLine[] = Array.isArray(data.dialogueLines)
+      ? data.dialogueLines.slice(0, firstPartCount)
+      : [];
+
+    // For 5-minute (24-turn) podcasts, generate Part 2 smoothly continuing Part 1 so nothing truncates
+    if (isTwoPartScript && allRawLines.length > 0) {
+      const remainingCount = presetCfg.targetLines - allRawLines.length;
+      if (remainingCount > 0) {
+        onProgress?.({
+          stage: 'script',
+          message: `AI đang viết tiếp kịch bản Podcast ${presetCfg.approxMinutesLabel} (Phần 2/2)...`,
+          completedSteps: 1,
+          totalSteps: 2,
+        });
+
+        const lastFewLines = allRawLines
+          .slice(-4)
+          .map((l) => `${l.speaker}: ${l.textEn}`)
+          .join('\n');
+        const nextSpeaker =
+          allRawLines[allRawLines.length - 1]?.speaker === 'Alex' ? 'Maya' : 'Alex';
+
+        const promptPart2 = `Tiếp nối mạch Podcast "${data.title}" giữa Alex và Maya (trình độ ${level || 'B1'}, chủ đề ${topic || data.topic}).
+4 câu thoại gần nhất của Phần 1:
+${lastFewLines}
+
+Hãy viết tiếp Phần 2 gồm đúng ${remainingCount} lượt thoại (bắt đầu bằng ${nextSpeaker}, xen kẽ Alex và Maya), đào sâu thêm ví dụ thực tế, lời khuyên hữu ích và kết thúc tập Podcast tự nhiên.
+Tiếp tục lồng ghép tự nhiên các từ vựng: ${termList}.
+Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC viết tiếng Việt có đầy đủ dấu thanh chuẩn UTF-8.`;
+
+        try {
+          const interaction2 = await createTextInteractionResilient({
+            input: promptPart2,
+            thinking_level: 'low',
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: {
+                type: 'object',
+                properties: {
+                  dialogueLines: {
+                    type: 'array',
+                    items: DIALOGUE_LINE_SCHEMA,
+                  },
+                },
+                required: ['dialogueLines'],
+              },
+            },
+          });
+          const rawJson2 = interaction2.output_text?.trim();
+          if (rawJson2) {
+            const parsed2 = JSON.parse(rawJson2);
+            if (Array.isArray(parsed2.dialogueLines)) {
+              allRawLines = [...allRawLines, ...parsed2.dialogueLines.slice(0, remainingCount)];
+            }
+          }
+        } catch {
+          // Keep Part 1 cleanly if Part 2 fails transiently
+        }
+      }
+    }
+
     let cursorSec = 0;
-    const normalizedLines = (data.dialogueLines || []).slice(0, 14).map(
-      (
-        line: {
-          speaker: 'Alex' | 'Maya';
-          textEn: string;
-          textVi: string;
-          ipaFocus: string;
-          durationSec?: number;
-        },
-        idx: number,
-      ) => {
-        const dur = Math.max(3, Math.min(8, Math.round(line.durationSec || 4.5)));
-        const startSec = cursorSec;
-        const endSec = cursorSec + dur;
-        cursorSec = endSec;
-        return {
-          id: `line-${idx + 1}`,
-          speaker: line.speaker === 'Alex' ? 'Alex' : 'Maya',
-          textEn: line.textEn,
-          textVi: line.textVi,
-          ipaFocus: line.ipaFocus || '',
-          startSec,
-          endSec,
-        };
-      },
-    );
+    const normalizedLines = allRawLines.slice(0, 24).map((line, idx) => {
+      const dur = Math.max(
+        3,
+        Math.min(18, Math.round(line.durationSec || presetCfg.defaultLineDurationSec)),
+      );
+      const startSec = cursorSec;
+      const endSec = cursorSec + dur;
+      cursorSec = endSec;
+      return {
+        id: `line-${idx + 1}`,
+        speaker: (line.speaker === 'Alex' ? 'Alex' : 'Maya') as 'Alex' | 'Maya',
+        textEn: line.textEn,
+        textVi: line.textVi,
+        ipaFocus: line.ipaFocus || '',
+        startSec,
+        endSec,
+      };
+    });
 
     return {
       title: data.title,
@@ -513,10 +633,149 @@ Yêu cầu:
       sceneKey: sceneKey || data.sceneKey || 'office',
       summaryVi: data.summaryVi,
       grammarNotes: (data.grammarNotes || []).slice(0, 6),
-      targetTerms: vocabTerms.slice(0, 12).map((v) => v.term),
+      targetTerms: vocabTerms.slice(0, 14).map((v) => v.term),
       dialogueLines: normalizedLines,
+      durationPreset: presetCfg.preset,
     };
   }
+
+  /**
+   * Synthesizes a multi-turn dual-speaker podcast audio file on the server in compact 6-turn segments,
+   * concatenates the resulting 24kHz WAV buffers into one seamless file, and serves it via binary URL.
+   */
+  async function synthesizeChunkedDialogueAudio(
+    lines: Array<{ speaker: string; textEn: string }>,
+    onProgress?: (p: AiJobProgress) => void,
+  ): Promise<{
+    audioId: string;
+    audioUrl: string;
+    mimeType: string;
+    durationSec: number;
+    sizeBytes: number;
+  }> {
+    const safeLines = lines.slice(0, 24).filter((l) => l.textEn?.trim());
+    if (safeLines.length === 0) {
+      throw Object.assign(new Error('Thiếu kịch bản hội thoại để tổng hợp giọng đọc.'), {
+        httpStatus: 400,
+      });
+    }
+
+    const segments = chunkDialogueForTts(safeLines, 6);
+    const wavBuffers: Uint8Array[] = [];
+
+    for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+      onProgress?.({
+        stage: 'audio',
+        message: `AI đang thu âm 2 giọng Podcast (chặng ${sIdx + 1}/${segments.length})...`,
+        completedSteps: sIdx,
+        totalSteps: segments.length,
+      });
+
+      const segmentLines = segments[sIdx];
+      const inputBlocks = segmentLines.map((line) => {
+        const spk = line.speaker === 'Alex' ? 'Alex' : 'Maya';
+        return {
+          type: 'text' as const,
+          text: `${spk}: ${line.textEn.trim().slice(0, 360)}`,
+          annotations: [
+            {
+              type: 'speech_metadata' as const,
+              speaker: spk,
+              style:
+                spk === 'Alex'
+                  ? 'Warm, articulate American English podcast host at natural conversational pace'
+                  : 'Friendly, clear English podcast co-host with expressive natural intonation',
+            },
+          ],
+        };
+      });
+
+      let segmentAudioBase64: string | undefined;
+      let lastErr: unknown;
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) await sleepMs(800);
+        try {
+          const interaction = await runWithTimeout(
+            (signal) =>
+              audioAi.interactions.create(
+                {
+                  model: 'gemini-3.8-flash-tts',
+                  input: inputBlocks,
+                  response_format: { type: 'audio' },
+                  generation_config: {
+                    speech_config: {
+                      speakers: [
+                        { speaker: 'Alex', voice: 'Puck' },
+                        { speaker: 'Maya', voice: 'Kore' },
+                      ],
+                    },
+                  },
+                  store: false,
+                } as Parameters<typeof audioAi.interactions.create>[0],
+                { signal } as Record<string, unknown>,
+              ),
+            45000,
+            `tts-segment-${sIdx + 1}`,
+          );
+          const outputAudio = (interaction as { output_audio?: { data?: string } })?.output_audio;
+          if (outputAudio?.data) {
+            segmentAudioBase64 = outputAudio.data;
+            break;
+          }
+        } catch (err) {
+          lastErr = err;
+          if (!isTransientAiError(err)) throw err;
+        }
+      }
+
+      if (!segmentAudioBase64) {
+        throw lastErr || new Error(`Không thể tổng hợp giọng đọc ở chặng ${sIdx + 1}.`);
+      }
+
+      wavBuffers.push(new Uint8Array(Buffer.from(segmentAudioBase64, 'base64')));
+    }
+
+    onProgress?.({
+      stage: 'audio',
+      message: 'Đang ghép hoàn thiện file Podcast 2 giọng...',
+      completedSteps: segments.length,
+      totalSteps: segments.length,
+    });
+
+    const { wav, durationSec } = concatenateWavBuffers(wavBuffers, 300);
+    const wavNodeBuffer = Buffer.from(wav.buffer, wav.byteOffset, wav.byteLength);
+    const audioId = `pod-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+    pruneOldJobs();
+    podcastAudioCache.set(audioId, {
+      wav: wavNodeBuffer,
+      mimeType: 'audio/wav',
+      durationSec,
+      createdAtMs: Date.now(),
+    });
+
+    return {
+      audioId,
+      audioUrl: `/api/ai/podcast-audio/${audioId}`,
+      mimeType: 'audio/wav',
+      durationSec,
+      sizeBytes: wavNodeBuffer.byteLength,
+    };
+  }
+
+  // Binary Podcast WAV download/streaming endpoint
+  app.get('/api/ai/podcast-audio/:audioId', (req, res) => {
+    const entry = podcastAudioCache.get(req.params.audioId);
+    if (!entry) {
+      res.status(404).json({ error: 'Bản thu tạm trên máy chủ đã hết hạn. Hãy bấm tạo lại âm thanh.' });
+      return;
+    }
+    res.setHeader('Content-Type', entry.mimeType);
+    res.setHeader('Content-Length', String(entry.wav.byteLength));
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(entry.wav);
+  });
 
   // Async Job Polling Endpoints (immune to upstream reverse-proxy 30s 502 timeouts)
   app.post('/api/ai/jobs/scan-whiteboard', (req, res) => {
@@ -545,7 +804,63 @@ Yêu cầu:
       res.status(400).json({ error: 'Cần ít nhất 1 từ vựng để tạo bài hội thoại & shadowing.' });
       return;
     }
-    const job = createBackgroundJob(() => executeGenerateLesson(req.body));
+    const job = createBackgroundJob((setProgress) =>
+      executeGenerateLesson(req.body, setProgress),
+    );
+    res.status(202).json({ jobId: job.id, status: job.status });
+  });
+
+  // Server-owned end-to-end Podcast pipeline: AI writes the script AND voices it directly on the server!
+  app.post('/api/ai/jobs/create-podcast', (req, res) => {
+    if (!assertApiKeyConfigured(res)) return;
+    if (!Array.isArray(req.body?.vocabTerms) || req.body.vocabTerms.length === 0) {
+      res.status(400).json({ error: 'Cần ít nhất 1 từ vựng để tạo tập Podcast.' });
+      return;
+    }
+    const synthesizeAudio = req.body?.synthesizeAudio !== false;
+    const job = createBackgroundJob(
+      async (setProgress) => {
+        const lesson = await executeGenerateLesson(req.body, setProgress);
+        let audio: {
+          audioId: string;
+          audioUrl: string;
+          mimeType: string;
+          durationSec: number;
+          sizeBytes: number;
+        } | null = null;
+
+        if (synthesizeAudio && lesson.dialogueLines.length > 0) {
+          try {
+            audio = await synthesizeChunkedDialogueAudio(lesson.dialogueLines, setProgress);
+          } catch {
+            // Still deliver the complete script cleanly if audio synthesis fails transiently
+            audio = null;
+          }
+        }
+        return { lesson, audio };
+      },
+      {
+        stage: 'script',
+        message: 'AI đang khởi tạo kịch bản Podcast trên máy chủ...',
+      },
+    );
+    res.status(202).json({ jobId: job.id, status: job.status });
+  });
+
+  // Non-blocking chunked audio synthesis for any existing episode (up to 24 turns)
+  app.post('/api/ai/jobs/tts-dialogue', (req, res) => {
+    if (!assertApiKeyConfigured(res)) return;
+    if (!Array.isArray(req.body?.lines) || req.body.lines.length === 0) {
+      res.status(400).json({ error: 'Thiếu kịch bản hội thoại.' });
+      return;
+    }
+    const job = createBackgroundJob(
+      (setProgress) => synthesizeChunkedDialogueAudio(req.body.lines, setProgress),
+      {
+        stage: 'audio',
+        message: 'AI đang chuẩn bị thu âm 2 giọng Podcast...',
+      },
+    );
     res.status(202).json({ jobId: job.id, status: job.status });
   });
 
@@ -558,6 +873,7 @@ Yêu cầu:
     res.json({
       jobId: job.id,
       status: job.status,
+      progress: job.progress,
       result: job.status === 'done' ? job.result : undefined,
       error: job.status === 'error' ? job.error : undefined,
     });
