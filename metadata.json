@@ -1,0 +1,6 @@
+{
+  "name": "BoardLingo",
+  "description": "Smart English learning studio for Vietnamese learners: scan classroom whiteboards with AI, build a daily Spaced Repetition vocabulary bank, practice contextual exercises, and master pronunciation with interactive Shadowing & AI Roleplay.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

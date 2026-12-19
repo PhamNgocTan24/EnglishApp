@@ -1,0 +1,280 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Reusable Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    // --- Validation Blueprints (Anti-Update-Gap) ---
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'displayName', 'dailyGoal', 'streakDays',
+          'totalReviews', 'lastStudyDate', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'displayName', 'dailyGoal', 'streakDays',
+          'totalReviews', 'lastStudyDate', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 100
+        && data.dailyGoal is number
+        && data.dailyGoal >= 5
+        && data.dailyGoal <= 100
+        && data.streakDays is number
+        && data.streakDays >= 0
+        && data.streakDays <= 36500
+        && data.totalReviews is number
+        && data.totalReviews >= 0
+        && data.totalReviews <= 10000000
+        && data.lastStudyDate is string
+        && data.lastStudyDate.size() == 10
+        && data.lastStudyDate.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVocabItem(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'lessonId', 'term', 'ipa', 'partOfSpeech',
+          'meaningVi', 'exampleEn', 'exampleVi', 'collocations',
+          'pronunciationTip', 'srsLevel', 'easeFactor', 'intervalMinutes',
+          'nextReviewAt', 'reviewCount', 'source', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'lessonId', 'term', 'ipa', 'partOfSpeech',
+          'meaningVi', 'exampleEn', 'exampleVi', 'collocations',
+          'pronunciationTip', 'srsLevel', 'easeFactor', 'intervalMinutes',
+          'nextReviewAt', 'reviewCount', 'source', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && isValidId(data.lessonId)
+        && data.term is string
+        && data.term.size() >= 1
+        && data.term.size() <= 120
+        && data.ipa is string
+        && data.ipa.size() <= 120
+        && data.partOfSpeech is string
+        && data.partOfSpeech.size() <= 40
+        && data.meaningVi is string
+        && data.meaningVi.size() >= 1
+        && data.meaningVi.size() <= 300
+        && data.exampleEn is string
+        && data.exampleEn.size() <= 400
+        && data.exampleVi is string
+        && data.exampleVi.size() <= 400
+        && data.collocations is list
+        && data.collocations.size() <= 6
+        && (data.collocations.size() == 0 || (data.collocations[0] is string && data.collocations[0].size() <= 120))
+        && data.pronunciationTip is string
+        && data.pronunciationTip.size() <= 300
+        && data.srsLevel is number
+        && data.srsLevel >= 1
+        && data.srsLevel <= 5
+        && data.easeFactor is number
+        && data.easeFactor >= 1.3
+        && data.easeFactor <= 3.5
+        && data.intervalMinutes is number
+        && data.intervalMinutes >= 0
+        && data.intervalMinutes <= 525600
+        && data.nextReviewAt is number
+        && data.nextReviewAt >= 0
+        && data.reviewCount is number
+        && data.reviewCount >= 0
+        && data.reviewCount <= 100000
+        && data.source is string
+        && data.source.size() <= 20
+        && data.source in ['whiteboard', 'shadowing', 'manual', 'seed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidStudyLesson(data, userId) {
+      return data.keys().hasAll([
+          'userId', 'title', 'topic', 'level', 'sceneKey',
+          'summaryVi', 'grammarNotes', 'targetTerms', 'dialogueLines',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId', 'title', 'topic', 'level', 'sceneKey',
+          'summaryVi', 'grammarNotes', 'targetTerms', 'dialogueLines',
+          'status', 'createdAt', 'updatedAt'
+        ])
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 160
+        && data.topic is string
+        && data.topic.size() >= 1
+        && data.topic.size() <= 100
+        && data.level is string
+        && data.level.size() <= 8
+        && data.level in ['A2', 'B1', 'B2', 'C1']
+        && data.sceneKey is string
+        && data.sceneKey.size() <= 20
+        && data.sceneKey in ['office', 'coffee', 'airport']
+        && data.summaryVi is string
+        && data.summaryVi.size() <= 600
+        && data.grammarNotes is list
+        && data.grammarNotes.size() <= 8
+        && (data.grammarNotes.size() == 0 || (data.grammarNotes[0] is string && data.grammarNotes[0].size() <= 300))
+        && data.targetTerms is list
+        && data.targetTerms.size() <= 25
+        && (data.targetTerms.size() == 0 || (data.targetTerms[0] is string && data.targetTerms[0].size() <= 120))
+        && data.dialogueLines is list
+        && data.dialogueLines.size() <= 24
+        && (data.dialogueLines.size() == 0 || data.dialogueLines[0] is map)
+        && data.status is string
+        && data.status.size() <= 16
+        && data.status in ['active', 'archived']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // --- Collection: /users/{userId} ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update study streak & totals
+          incoming().diff(existing()).affectedKeys().hasOnly(['streakDays', 'totalReviews', 'lastStudyDate', 'updatedAt']) ||
+          // Action: Update learner profile preferences
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'dailyGoal', 'updatedAt'])
+        );
+
+      allow delete: if false;
+
+      // --- Subcollection: /users/{userId}/vocab/{vocabId} ---
+      match /vocab/{vocabId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(vocabId)
+          && parentUserExists(userId);
+
+        allow list: if isOwner(userId)
+          && resource.data.userId == request.auth.uid
+          && parentUserExists(userId);
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(vocabId)
+          && isValidVocabItem(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(vocabId)
+          && isValidVocabItem(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: SRS review progression
+            incoming().diff(existing()).affectedKeys().hasOnly(['srsLevel', 'easeFactor', 'intervalMinutes', 'nextReviewAt', 'reviewCount', 'updatedAt']) ||
+            // Action: Edit vocabulary card details
+            incoming().diff(existing()).affectedKeys().hasOnly(['term', 'ipa', 'partOfSpeech', 'meaningVi', 'exampleEn', 'exampleVi', 'collocations', 'pronunciationTip', 'updatedAt'])
+          )
+          && parentUserExists(userId);
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(vocabId)
+          && parentUserExists(userId);
+      }
+
+      // --- Subcollection: /users/{userId}/lessons/{lessonId} ---
+      match /lessons/{lessonId} {
+        allow get: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(lessonId)
+          && parentUserExists(userId);
+
+        allow list: if isOwner(userId)
+          && resource.data.userId == request.auth.uid
+          && parentUserExists(userId);
+
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(lessonId)
+          && isValidStudyLesson(incoming(), userId)
+          && incoming().status == 'active'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(lessonId)
+          && isValidStudyLesson(incoming(), userId)
+          && existing().status != 'archived'
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Update generated dialogue or notes
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'summaryVi', 'grammarNotes', 'targetTerms', 'dialogueLines', 'updatedAt']) ||
+            // Action: Archive lesson (terminal state)
+            (incoming().status == 'archived' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+          )
+          && parentUserExists(userId);
+
+        allow delete: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(lessonId)
+          && parentUserExists(userId);
+      }
+    }
+  }
+}
