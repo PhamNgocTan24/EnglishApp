@@ -27,10 +27,30 @@ import type {
   VocabItem,
 } from '../types/learning';
 import { SCENE_IMAGES } from '../data/seedData';
-import { lookupWordWithAi, scoreShadowingAttempt } from '../lib/aiApi';
-import { playEnglishSpeech, stopActiveAudio } from '../lib/audioPlayer';
+import {
+  lookupWordFreeDictionary,
+  lookupWordWithAi,
+  scoreShadowingAttempt,
+} from '../lib/aiApi';
+import {
+  countCachedShadowingLines,
+  ensureShadowingBatchCached,
+  getAiTtsCooldownRemainingSec,
+  hydrateShadowingLinesFromPodcastBlob,
+  isTtsLineCached,
+  playDictionaryAudio,
+  playEnglishSpeech,
+  stopActiveAudio,
+  subscribeAiTtsCooldown,
+  subscribeTtsCacheUpdates,
+} from '../lib/audioPlayer';
+import {
+  loadDictEntryFromDb,
+  saveDictEntryToDb,
+} from '../lib/dictionaryCacheStore';
 import {
   loadPodcastAudioFromDb,
+  type StoredPodcastAudio,
   type StoredPodcastMeta,
 } from '../lib/podcastAudioStore';
 import {
@@ -38,6 +58,8 @@ import {
   type PodcastDurationPreset,
 } from '../utils/wavConcat';
 import { scoreShadowAttempt } from '../utils/shadowScoring';
+import { selectPodcastVocabBySrsPriority } from '../utils/srsEngine';
+import { AccentToggle, usePreferredAccent } from './AccentToggle';
 
 interface ShadowingStudioViewProps {
   lessons: StudyLesson[];
@@ -52,11 +74,12 @@ interface ShadowingStudioViewProps {
   cachedPodcastMeta: Record<string, StoredPodcastMeta>;
   podcastCacheVersion: number;
   onGenerateEpisode: (params: {
-    topic: string;
+    topic?: string;
     level: CefrLevel;
-    sceneKey: SceneKey;
+    sceneKey?: SceneKey;
     durationPreset: PodcastDurationPreset;
     synthesizeAudio: boolean;
+    selectedVocab?: Array<{ term: string; meaningVi?: string }>;
   }) => Promise<StudyLesson | null>;
   onSynthesizePodcast: (lesson: StudyLesson) => Promise<void>;
   onDeleteCachedPodcast: (lessonId: string) => Promise<void>;
@@ -113,8 +136,16 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
   const [selectedLessonId, setSelectedLessonId] = useState<string>(
     initialLessonId || lessons[0]?.id || '',
   );
+  const [accent] = usePreferredAccent();
   const [activeLineIdx, setActiveLineIdx] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [lineBuffering, setLineBuffering] = useState(false);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [aiCooldownSec, setAiCooldownSec] = useState<number>(() =>
+    getAiTtsCooldownRemainingSec(),
+  );
+  const [cachedLineCount, setCachedLineCount] = useState(0);
+  const [lookupAiLoading, setLookupAiLoading] = useState(false);
   const [playbackRate, setPlaybackRate] = useState(1.0);
   const [showViSub, setShowViSub] = useState(true);
   const [autoPauseShadow, setAutoPauseShadow] = useState(true);
@@ -124,23 +155,34 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
   // Persisted offline multi-speaker Podcast audio (loaded automatically from IndexedDB)
   const [persistedAudioUrl, setPersistedAudioUrl] = useState<string | null>(null);
   const [persistedAudioMeta, setPersistedAudioMeta] = useState<StoredPodcastMeta | null>(null);
+  const [persistedPodcastRecord, setPersistedPodcastRecord] =
+    useState<StoredPodcastAudio | null>(null);
+  const persistedPodcastRef = useRef<StoredPodcastAudio | null>(null);
+  persistedPodcastRef.current = persistedPodcastRecord;
+  const lastHydratedPodcastKeyRef = useRef<string | null>(null);
   const fullAudioRef = useRef<HTMLAudioElement | null>(null);
 
-  // Tap-to-lookup word (Shadow-to-Deck)
+  // Tap-to-lookup word (Shadow-to-Deck — AI-free free dictionary default + optional AI context)
   const [lookupLoading, setLookupLoading] = useState(false);
+  const [lookupAiUpgradeBusy, setLookupAiUpgradeBusy] = useState(false);
+  const [lookupAiUpgradeError, setLookupAiUpgradeError] = useState<string | null>(null);
   const [lookupWord, setLookupWord] = useState<string | null>(null);
   const [lookupResult, setLookupResult] = useState<{
     term: string;
     ipa: string;
     partOfSpeech: string;
     meaningVi: string;
+    definitionEn?: string;
     exampleEn: string;
     exampleVi: string;
     collocations: string[];
     pronunciationTip: string;
+    audioUrl?: string;
+    source?: 'vault' | 'dictionary' | 'ai';
     alreadyInVault?: boolean;
   } | null>(null);
   const [lookupSaved, setLookupSaved] = useState(false);
+  const lookupReqIdRef = useRef(0);
 
   // Recording & Shadowing pronunciation scoring
   const [isRecording, setIsRecording] = useState(false);
@@ -153,13 +195,22 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
 
   // Generate new AI episode modal/drawer state
   const [showGenerator, setShowGenerator] = useState(false);
-  const [genTopic, setGenTopic] = useState('Thảo luận dự án & thuyết trình');
+  const [scenarioMode, setScenarioMode] = useState<'auto' | 'custom'>('auto');
+  const [genTopic, setGenTopic] = useState('');
   const [genLevel, setGenLevel] = useState<CefrLevel>('B1');
   const [genScene, setGenScene] = useState<SceneKey>('office');
   const [genDuration, setGenDuration] = useState<PodcastDurationPreset>('1m');
   const [genWithAudio, setGenWithAudio] = useState(true);
+  const [srsRollSeed, setSrsRollSeed] = useState(0);
 
   const playSessionRef = useRef(0);
+
+  // Pick SRS-priority vocabulary matched to the chosen podcast duration (6 / 10 / 15 words)
+  const srsPodcastPick = useMemo(() => {
+    void srsRollSeed;
+    const presetCfg = PODCAST_PRESETS[genDuration];
+    return selectPodcastVocabBySrsPriority(vocab, presetCfg.targetVocabCount, Date.now());
+  }, [vocab, genDuration, srsRollSeed]);
 
   useEffect(() => {
     if (initialLessonId && lessons.some((l) => l.id === initialLessonId)) {
@@ -189,6 +240,7 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
     if (!targetLessonId) {
       setPersistedAudioUrl(null);
       setPersistedAudioMeta(null);
+      setPersistedPodcastRecord(null);
       return;
     }
 
@@ -197,6 +249,7 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
       if (record && record.blob) {
         objectUrl = URL.createObjectURL(record.blob);
         setPersistedAudioUrl(objectUrl);
+        setPersistedPodcastRecord(record);
         setPersistedAudioMeta({
           lessonId: record.lessonId,
           durationSec: record.durationSec,
@@ -207,6 +260,7 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
       } else {
         setPersistedAudioUrl(null);
         setPersistedAudioMeta(null);
+        setPersistedPodcastRecord(null);
       }
     });
 
@@ -219,14 +273,73 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
   }, [currentLesson?.id, podcastCacheVersion]);
 
   const lines: DialogueLine[] = currentLesson?.dialogueLines || [];
+
+  // Whenever this lesson already has a saved full Podcast WAV, slice all lines locally in ~15ms
+  // so clicking Play on any line reuses the exact Podcast audio with 0 extra AI API calls!
+  useEffect(() => {
+    if (!persistedPodcastRecord || !currentLesson || lines.length === 0) return;
+    if (persistedPodcastRecord.lessonId !== currentLesson.id) return;
+
+    const hydrateKey = `${persistedPodcastRecord.lessonId}::${persistedPodcastRecord.createdAtMs}::${accent}`;
+    if (lastHydratedPodcastKeyRef.current === hydrateKey) return;
+    lastHydratedPodcastKeyRef.current = hydrateKey;
+
+    void hydrateShadowingLinesFromPodcastBlob({
+      podcastBlob: persistedPodcastRecord.blob,
+      lines,
+      accent,
+      lineRanges: persistedPodcastRecord.lineRanges,
+      forceOverwrite: true,
+    });
+  }, [persistedPodcastRecord, currentLesson, lines, accent]);
   const currentLine = lines[activeLineIdx] || lines[0] || null;
   const sceneMeta = SCENE_IMAGES[currentLesson?.sceneKey || 'office'] || SCENE_IMAGES.office;
   const isSynthesizingCurrentLesson =
     Boolean(currentLesson) && audioGenLessonId === currentLesson.id;
 
+  // Keep latest playback toggles available inside the active shadowing playback loop
+  const playbackRateRef = useRef(playbackRate);
+  playbackRateRef.current = playbackRate;
+  const autoPauseShadowRef = useRef(autoPauseShadow);
+  autoPauseShadowRef.current = autoPauseShadow;
+  const loopCurrentLineRef = useRef(loopCurrentLine);
+  loopCurrentLineRef.current = loopCurrentLine;
+
+  // Track how many lines in the current lesson are persisted in L1 RAM / L2 IndexedDB cache
+  useEffect(() => {
+    let active = true;
+    const refreshCount = () => {
+      if (!currentLesson || lines.length === 0) {
+        if (active) setCachedLineCount(0);
+        return;
+      }
+      void countCachedShadowingLines(lines, accent).then((count) => {
+        if (active) setCachedLineCount(count);
+      });
+    };
+    refreshCount();
+    const unsub = subscribeTtsCacheUpdates(() => {
+      refreshCount();
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, [currentLesson, lines, accent]);
+
+  // Subscribe to AI TTS 429 cooldown state so UI shows a calm inline notice while falling back
+  useEffect(() => {
+    setAiCooldownSec(getAiTtsCooldownRemainingSec());
+    return subscribeAiTtsCooldown((remaining) => {
+      setAiCooldownSec(remaining);
+    });
+  }, []);
+
   function stopPlayback() {
     playSessionRef.current += 1;
     setIsPlaying(false);
+    setLineBuffering(false);
+    setBatchLoading(false);
     setShadowCountdown(null);
     stopActiveAudio();
     if (fullAudioRef.current) {
@@ -246,14 +359,73 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
       const line = lines[idx];
       const voice = line.speaker === 'Alex' ? 'Puck' : 'Kore';
 
+      // 1. ZERO-AI REUSE: if a saved full Podcast WAV exists for this lesson, slice all lines locally
+      // from that Podcast file so we NEVER call Gemini AI again for the exact same script!
+      const alreadyCached = await isTtsLineCached(line.textEn, voice, accent);
+      if (playSessionRef.current !== sessionId) break;
+
+      const savedPodcast = persistedPodcastRef.current;
+      const hasSavedPodcast =
+        Boolean(savedPodcast) && savedPodcast?.lessonId === currentLesson.id;
+
+      if (!alreadyCached && hasSavedPodcast && savedPodcast) {
+        await hydrateShadowingLinesFromPodcastBlob({
+          podcastBlob: savedPodcast.blob,
+          lines,
+          accent,
+          lineRanges: savedPodcast.lineRanges,
+          forceOverwrite: false,
+        });
+      } else if (!alreadyCached && !hasSavedPodcast && getAiTtsCooldownRemainingSec() === 0) {
+        // 2. No full Podcast yet -> batch-synthesize up to 5 uncached lines in 1 single AI call
+        setBatchLoading(true);
+        setLineBuffering(true);
+        await ensureShadowingBatchCached(lines, idx, accent, 5);
+        if (playSessionRef.current === sessionId) {
+          setBatchLoading(false);
+        }
+      }
+      if (playSessionRef.current !== sessionId) break;
+
+      // Batch-boundary lookahead (only needed when NO full Podcast exists yet)
+      if (
+        !hasSavedPodcast &&
+        !loopCurrentLineRef.current &&
+        idx + 1 < lines.length &&
+        getAiTtsCooldownRemainingSec() === 0
+      ) {
+        const nextLine = lines[idx + 1];
+        const nextVoice = nextLine.speaker === 'Alex' ? 'Puck' : 'Kore';
+        void isTtsLineCached(nextLine.textEn, nextVoice, accent).then((nextCached) => {
+          if (
+            !nextCached &&
+            playSessionRef.current === sessionId &&
+            getAiTtsCooldownRemainingSec() === 0
+          ) {
+            void ensureShadowingBatchCached(lines, idx + 1, accent, 5);
+          }
+        });
+      }
+
+      setLineBuffering(true);
       await playEnglishSpeech(line.textEn, {
+        mode: 'ai',
         voice,
-        rate: playbackRate,
+        rate: playbackRateRef.current,
+        accent,
+        onFirstAudio: () => {
+          if (playSessionRef.current === sessionId) {
+            setLineBuffering(false);
+          }
+        },
       });
+      if (playSessionRef.current === sessionId) {
+        setLineBuffering(false);
+      }
 
       if (playSessionRef.current !== sessionId) break;
 
-      if (autoPauseShadow) {
+      if (autoPauseShadowRef.current) {
         // Pause 3 seconds for learner to shadow aloud
         for (let sec = 3; sec >= 1; sec--) {
           if (playSessionRef.current !== sessionId) break;
@@ -264,7 +436,7 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
         if (playSessionRef.current !== sessionId) break;
       }
 
-      if (loopCurrentLine) {
+      if (loopCurrentLineRef.current) {
         continue;
       }
       idx += 1;
@@ -272,6 +444,8 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
 
     if (playSessionRef.current === sessionId) {
       setIsPlaying(false);
+      setLineBuffering(false);
+      setBatchLoading(false);
       setShadowCountdown(null);
     }
   }
@@ -292,16 +466,22 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
   async function handleTapWord(rawWord: string) {
     const clean = rawWord.replace(/[^a-zA-Z'-]/g, '').trim();
     if (!clean) return;
+    const reqId = ++lookupReqIdRef.current;
+    const cleanLower = clean.toLowerCase();
+
     setLookupWord(clean);
     setLookupSaved(false);
+    setLookupAiUpgradeBusy(false);
+    setLookupAiUpgradeError(null);
 
-    // Check local vault first for instant zero-latency definition
-    const existing = vocab.find(
-      (v) =>
-        v.term.toLowerCase() === clean.toLowerCase() ||
-        v.term.toLowerCase().includes(clean.toLowerCase()),
-    );
+    // 1. Check local SRS vault first (0ms, 0 API calls)
+    const existing = vocab.find((v) => {
+      const termLower = v.term.toLowerCase();
+      if (termLower === cleanLower) return true;
+      return cleanLower.length >= 3 && termLower.split(/\s+/).includes(cleanLower);
+    });
     if (existing) {
+      setLookupLoading(false);
       setLookupResult({
         term: existing.term,
         ipa: existing.ipa,
@@ -311,33 +491,132 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
         exampleVi: existing.exampleVi,
         collocations: existing.collocations,
         pronunciationTip: existing.pronunciationTip,
+        source: 'vault',
         alreadyInVault: true,
       });
       return;
     }
 
+    // 2. Check persistent IndexedDB dictionary cache (0ms, 0 API calls, survives F5)
+    const cachedDict = await loadDictEntryFromDb(cleanLower);
+    if (lookupReqIdRef.current !== reqId) return;
+    if (cachedDict) {
+      setLookupLoading(false);
+      setLookupResult({
+        term: cachedDict.term,
+        ipa: cachedDict.ipa,
+        partOfSpeech: cachedDict.partOfSpeech,
+        meaningVi: cachedDict.meaningVi,
+        definitionEn: cachedDict.definitionEn,
+        exampleEn: cachedDict.exampleEn || currentLine?.textEn || '',
+        exampleVi: cachedDict.exampleVi || currentLine?.textVi || '',
+        collocations: cachedDict.collocations,
+        pronunciationTip: cachedDict.pronunciationTip,
+        audioUrl: cachedDict.audioUrl,
+        source: cachedDict.source,
+        alreadyInVault: false,
+      });
+      return;
+    }
+
+    // 3. AI-Free Dictionary Lookup (Free Dictionary API + MyMemory EN->VI + Rule-based pronunciation tip)
     setLookupLoading(true);
     setLookupResult(null);
     try {
-      const data = await lookupWordWithAi({
-        word: clean,
-        contextSentence: currentLine?.textEn,
-      });
-      setLookupResult({ ...data, alreadyInVault: false });
+      const data = await lookupWordFreeDictionary({ word: clean, accent });
+      if (lookupReqIdRef.current !== reqId) return;
+
+      const resolvedEntry = {
+        term: data.term || clean,
+        ipa: data.ipa || '/.../',
+        partOfSpeech: data.partOfSpeech || 'word',
+        meaningVi:
+          data.meaningVi || `Từ xuất hiện trong câu: "${currentLine?.textVi || ''}"`,
+        definitionEn: data.definitionEn,
+        exampleEn: data.exampleEn || currentLine?.textEn || '',
+        exampleVi: data.exampleVi || currentLine?.textVi || '',
+        collocations: Array.isArray(data.collocations) ? data.collocations : [],
+        pronunciationTip:
+          data.pronunciationTip || 'Chú ý bật rõ âm cuối và trọng âm chính khi đọc nối câu.',
+        audioUrl: data.audioUrl,
+        source: 'dictionary' as const,
+      };
+
+      void saveDictEntryToDb(clean, resolvedEntry);
+      setLookupResult({ ...resolvedEntry, alreadyInVault: false });
     } catch {
+      if (lookupReqIdRef.current !== reqId) return;
       setLookupResult({
         term: clean,
         ipa: '/.../',
         partOfSpeech: 'word',
-        meaningVi: `Từ xuất hiện trong câu: "${currentLine?.textVi || ''}"`,
+        meaningVi: `Chưa có trong từ điển miễn phí — nhấn "Giải thích ngữ cảnh (AI)" để phân tích theo câu thoại.`,
         exampleEn: currentLine?.textEn || '',
         exampleVi: currentLine?.textVi || '',
         collocations: [],
         pronunciationTip: 'Chú ý bật rõ âm cuối khi đọc nối câu.',
+        source: 'dictionary',
         alreadyInVault: false,
       });
     } finally {
-      setLookupLoading(false);
+      if (lookupReqIdRef.current === reqId) {
+        setLookupLoading(false);
+      }
+    }
+  }
+
+  async function handleUpgradeLookupWithAi() {
+    if (!lookupResult || lookupAiUpgradeBusy) return;
+    const reqId = lookupReqIdRef.current;
+    const targetWord = lookupWord || lookupResult.term;
+    setLookupAiUpgradeBusy(true);
+    setLookupAiUpgradeError(null);
+
+    try {
+      const aiData = await lookupWordWithAi({
+        word: targetWord,
+        contextSentence: currentLine?.textEn,
+      });
+      if (lookupReqIdRef.current !== reqId) return;
+
+      const enriched = {
+        term: aiData.term || lookupResult.term,
+        ipa: aiData.ipa || lookupResult.ipa,
+        partOfSpeech: aiData.partOfSpeech || lookupResult.partOfSpeech,
+        meaningVi: aiData.meaningVi || lookupResult.meaningVi,
+        definitionEn: lookupResult.definitionEn,
+        exampleEn: aiData.exampleEn || lookupResult.exampleEn,
+        exampleVi: aiData.exampleVi || lookupResult.exampleVi,
+        collocations:
+          Array.isArray(aiData.collocations) && aiData.collocations.length > 0
+            ? aiData.collocations
+            : lookupResult.collocations,
+        pronunciationTip: aiData.pronunciationTip || lookupResult.pronunciationTip,
+        audioUrl: lookupResult.audioUrl,
+        source: 'ai' as const,
+      };
+
+      void saveDictEntryToDb(targetWord, enriched);
+      setLookupResult((prev) =>
+        prev
+          ? {
+              ...enriched,
+              alreadyInVault: prev.alreadyInVault,
+            }
+          : prev,
+      );
+    } catch (err) {
+      if (lookupReqIdRef.current === reqId) {
+        setLookupAiUpgradeError(
+          err instanceof Error
+            ? err.message
+            : 'AI đang bận tạm thời, bạn vẫn có thể dùng nghĩa từ điển phía trên.',
+        );
+      }
+    } finally {
+      if (lookupReqIdRef.current === reqId) {
+        setLookupAiUpgradeBusy(false);
+      }
     }
   }
 
@@ -443,17 +722,23 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
 
   async function handleGenerateEpisode(e: React.FormEvent) {
     e.preventDefault();
+    const customTopic = scenarioMode === 'custom' ? genTopic.trim() : '';
     const created = await onGenerateEpisode({
-      topic: genTopic.trim() || 'Workplace & Daily English',
+      topic: customTopic || undefined,
       level: genLevel,
-      sceneKey: genScene,
+      sceneKey: customTopic ? genScene : undefined,
       durationPreset: genDuration,
       synthesizeAudio: genWithAudio,
+      selectedVocab: srsPodcastPick.selected.map((v) => ({
+        term: v.term,
+        meaningVi: v.meaningVi,
+      })),
     });
     if (created) {
       setSelectedLessonId(created.id);
       setActiveLineIdx(0);
       setShowGenerator(false);
+      setSrsRollSeed((s) => s + 1);
     }
   }
 
@@ -479,8 +764,13 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
             {currentLesson.title}
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            {currentLesson.level} · {sceneMeta.location} · {lines.length} câu thoại · Nhấn vào bất kỳ từ nào trên phụ đề để tra & lưu SRS
+            {currentLesson.level} · {currentLesson.topic} · {lines.length} câu thoại · Nhấn vào bất kỳ từ nào trên phụ đề để tra & lưu SRS
           </p>
+          {currentLesson.summaryVi && (
+            <p className="text-xs text-slate-600 mt-1 max-w-[760px] leading-relaxed">
+              {currentLesson.summaryVi}
+            </p>
+          )}
         </div>
 
         <button
@@ -501,59 +791,11 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
         >
           <div className="space-y-1">
             <h2 className="font-display text-base font-semibold text-slate-950">
-              AI trên máy chủ tự viết kịch bản & thu âm Podcast từ {Math.min(10, vocab.length)} từ vựng gần nhất
+              AI tự viết kịch bản & thu âm Podcast theo từ ưu tiên SRS
             </h2>
             <p className="text-xs text-slate-500">
-              Toàn bộ kịch bản và ghép giọng Alex + Maya được xử lý trực tiếp trên server, sau đó lưu tự động vào bộ nhớ máy để bạn nghe lại sau khi F5.
+              Số lượng từ tự động theo thời lượng (6 / 10 / 15 từ), ưu tiên các từ đến hạn ôn tập hoặc cấp thấp nhất trong kho SRS của bạn.
             </p>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
-              <label htmlFor="gen-topic" className="block text-xs font-medium text-slate-700 mb-1">
-                Tình huống hội thoại
-              </label>
-              <input
-                id="gen-topic"
-                type="text"
-                value={genTopic}
-                onChange={(e) => setGenTopic(e.target.value)}
-                className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-600"
-              />
-            </div>
-
-            <div>
-              <label htmlFor="gen-level" className="block text-xs font-medium text-slate-700 mb-1">
-                Trình độ CEFR
-              </label>
-              <select
-                id="gen-level"
-                value={genLevel}
-                onChange={(e) => setGenLevel(e.target.value as CefrLevel)}
-                className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-600"
-              >
-                <option value="A2">A2 · Cơ bản</option>
-                <option value="B1">B1 · Trung cấp giao tiếp</option>
-                <option value="B2">B2 · Khá tự tin</option>
-                <option value="C1">C1 · Nâng cao công sở</option>
-              </select>
-            </div>
-
-            <div>
-              <label htmlFor="gen-scene" className="block text-xs font-medium text-slate-700 mb-1">
-                Bối cảnh hình ảnh
-              </label>
-              <select
-                id="gen-scene"
-                value={genScene}
-                onChange={(e) => setGenScene(e.target.value as SceneKey)}
-                className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-600"
-              >
-                <option value="office">Văn phòng & Họp nhóm</option>
-                <option value="coffee">Quán cà phê London</option>
-                <option value="airport">Sân bay quốc tế</option>
-              </select>
-            </div>
           </div>
 
           {/* Podcast Duration Selector (1m / 3m / 5m) */}
@@ -584,11 +826,142 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                   >
                     <p className="text-xs font-semibold">{cfg.labelVi}</p>
                     <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                      {cfg.targetLines} lượt thoại · tự động chia đoạn nối mượt
+                      ~{cfg.vocabCountLabelVi} ưu tiên SRS · {cfg.targetLines} lượt thoại
                     </p>
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Selected SRS Priority Words Preview + Re-roll */}
+          <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-medium text-slate-800 tabular-nums">
+                Bộ từ ưu tiên ôn tập ({srsPodcastPick.selected.length} từ
+                {srsPodcastPick.dueCount > 0 ? ` · ${srsPodcastPick.dueCount} đến hạn SRS` : ''}
+                {srsPodcastPick.fillerCount > 0 ? ` · ${srsPodcastPick.fillerCount} từ cấp thấp` : ''})
+              </span>
+              <button
+                type="button"
+                onClick={() => setSrsRollSeed((s) => s + 1)}
+                disabled={vocab.length <= 1}
+                className="inline-flex items-center gap-1 font-medium text-sky-700 hover:underline disabled:opacity-40 whitespace-nowrap"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Chọn lại ngẫu nhiên
+              </button>
+            </div>
+            {srsPodcastPick.selected.length > 0 ? (
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {srsPodcastPick.selected.map((item, idx) => (
+                  <React.Fragment key={item.id}>
+                    {idx > 0 && <span className="text-slate-400"> · </span>}
+                    <span className="font-medium text-slate-900">{item.term}</span>
+                    <span className="text-slate-400 font-mono text-[11px]"> C{item.srsLevel}</span>
+                  </React.Fragment>
+                ))}
+              </p>
+            ) : (
+              <p className="text-xs text-amber-800">
+                Kho SRS chưa có từ vựng nào. Hãy quét ảnh bảng hoặc nhập từ trước.
+              </p>
+            )}
+          </div>
+
+          {/* Scenario Mode: AI Auto-Scenario (default) vs Custom User Context */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <div className="lg:col-span-8 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium text-slate-700">
+                  Tình huống hội thoại
+                </span>
+                <div
+                  role="group"
+                  aria-label="Cách chọn tình huống Podcast"
+                  className="inline-flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg text-[11px]"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setScenarioMode('auto')}
+                    className={`px-2.5 py-1 font-medium rounded-md transition-colors whitespace-nowrap ${
+                      scenarioMode === 'auto'
+                        ? 'bg-white text-slate-950 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    AI tự nghĩ tình huống
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScenarioMode('custom')}
+                    className={`px-2.5 py-1 font-medium rounded-md transition-colors whitespace-nowrap ${
+                      scenarioMode === 'custom'
+                        ? 'bg-white text-slate-950 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Tự nhập bối cảnh
+                  </button>
+                </div>
+              </div>
+
+              {scenarioMode === 'auto' ? (
+                <p className="px-3.5 py-2.5 text-xs text-slate-600 bg-slate-50 border border-dashed border-slate-300 rounded-lg leading-relaxed">
+                  AI sẽ tự sáng tạo một câu chuyện đời thường thú vị, hài hước để nối liền mạch cả {srsPodcastPick.selected.length} từ vựng (dù khác lĩnh vực) và tự chọn bối cảnh phù hợp nhất.
+                </p>
+              ) : (
+                <div className="space-y-1.5">
+                  <label htmlFor="gen-topic" className="sr-only">
+                    Tự nhập bối cảnh hoặc tình huống Podcast
+                  </label>
+                  <input
+                    id="gen-topic"
+                    type="text"
+                    value={genTopic}
+                    onChange={(e) => setGenTopic(e.target.value)}
+                    placeholder="Ví dụ: Hai đồng nghiệp trễ chuyến bay và ngồi tán gẫu ở quán cà phê (để trống AI tự nghĩ)"
+                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className={`lg:col-span-4 grid gap-3 ${scenarioMode === 'custom' ? 'grid-cols-2 lg:grid-cols-1' : 'grid-cols-1'}`}>
+              <div>
+                <label htmlFor="gen-level" className="block text-xs font-medium text-slate-700 mb-1">
+                  Trình độ CEFR
+                </label>
+                <select
+                  id="gen-level"
+                  value={genLevel}
+                  onChange={(e) => setGenLevel(e.target.value as CefrLevel)}
+                  className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-600"
+                >
+                  <option value="A2">A2 · Cơ bản</option>
+                  <option value="B1">B1 · Trung cấp giao tiếp</option>
+                  <option value="B2">B2 · Khá tự tin</option>
+                  <option value="C1">C1 · Nâng cao công sở</option>
+                </select>
+              </div>
+
+              {scenarioMode === 'custom' && (
+                <div>
+                  <label htmlFor="gen-scene" className="block text-xs font-medium text-slate-700 mb-1">
+                    Bối cảnh hình ảnh
+                  </label>
+                  <select
+                    id="gen-scene"
+                    value={genScene}
+                    onChange={(e) => setGenScene(e.target.value as SceneKey)}
+                    className="w-full px-3 py-2 text-sm bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-2 focus:ring-sky-600"
+                  >
+                    <option value="office">Văn phòng & Họp nhóm</option>
+                    <option value="coffee">Quán cà phê London</option>
+                    <option value="airport">Sân bay quốc tế</option>
+                  </select>
+                </div>
+              )}
             </div>
           </div>
 
@@ -635,7 +1008,7 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
               </button>
               <button
                 type="submit"
-                disabled={episodeGenBusy}
+                disabled={episodeGenBusy || srsPodcastPick.selected.length === 0}
                 className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors disabled:opacity-60 whitespace-nowrap"
               >
                 {episodeGenBusy ? (
@@ -644,9 +1017,9 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                     Đang tạo Podcast trên server...
                   </>
                 ) : genWithAudio ? (
-                  `Tạo tập Podcast ${PODCAST_PRESETS[genDuration].approxMinutesLabel}`
+                  `Tạo tập Podcast ${PODCAST_PRESETS[genDuration].approxMinutesLabel} (${srsPodcastPick.selected.length} từ)`
                 ) : (
-                  'Chỉ tạo kịch bản thoại'
+                  `Chỉ tạo kịch bản (${srsPodcastPick.selected.length} từ)`
                 )}
               </button>
             </div>
@@ -768,8 +1141,16 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                   >
                     {isPlaying ? (
                       <>
-                        <Pause className="w-4 h-4" />
-                        Tạm dừng
+                        {batchLoading || lineBuffering ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Pause className="w-4 h-4" />
+                        )}
+                        {batchLoading
+                          ? 'Đang tải lô 5 câu AI...'
+                          : lineBuffering
+                            ? 'Đang nối giọng AI...'
+                            : 'Tạm dừng'}
                       </>
                     ) : (
                       <>
@@ -793,28 +1174,37 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                   </button>
                 </div>
 
-                {/* Speed Segmented Control */}
-                <div
-                  role="group"
-                  aria-label="Tốc độ phát âm"
-                  className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
-                >
-                  {SPEED_OPTIONS.map((spd) => (
-                    <button
-                      key={spd}
-                      type="button"
-                      onClick={() => setPlaybackRate(spd)}
-                      className={`px-2.5 py-1 font-mono text-xs font-medium rounded-md transition-colors tabular-nums ${
-                        playbackRate === spd
-                          ? 'bg-white text-slate-950 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-950'
-                      }`}
-                    >
-                      {spd}x
-                    </button>
-                  ))}
+                {/* US/UK Accent + Speed Segmented Controls */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <AccentToggle />
+                  <div
+                    role="group"
+                    aria-label="Tốc độ phát âm"
+                    className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
+                  >
+                    {SPEED_OPTIONS.map((spd) => (
+                      <button
+                        key={spd}
+                        type="button"
+                        onClick={() => setPlaybackRate(spd)}
+                        className={`px-2.5 py-1 font-mono text-xs font-medium rounded-md transition-colors tabular-nums ${
+                          playbackRate === spd
+                            ? 'bg-white text-slate-950 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-950'
+                        }`}
+                      >
+                        {spd}x
+                      </button>
+                    ))}
+                  </div>
                 </div>
               </div>
+
+              {aiCooldownSec > 0 && (
+                <p className="text-xs text-amber-800 tabular-nums">
+                  AI tạm chạm giới hạn · đang phát tạm giọng thiết bị (tự bật lại AI sau {aiCooldownSec}s)
+                </p>
+              )}
 
               {/* Shadowing Mode Toggles + Multi-Speaker Podcast Audio */}
               <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-slate-100 text-xs">
@@ -945,18 +1335,23 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
             </div>
           </section>
 
-          {/* Tap-to-Lookup Dictionary Card (Shadow-to-Deck) */}
+          {/* Tap-to-Lookup Dictionary Card (Shadow-to-Deck — AI-Free Default + Optional AI Context) */}
           {(lookupWord || lookupLoading) && (
             <section className="bg-white border border-slate-200 rounded-xl p-5 space-y-3">
-              <div className="flex items-start justify-between gap-4">
-                <div>
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                <div className="min-w-0 flex-1">
                   <p className="text-xs font-medium text-sky-700 mb-0.5">
-                    Tra nhanh từ phụ đề · Shadow-to-Deck
+                    Tra nhanh từ phụ đề ·{' '}
+                    {lookupResult?.source === 'vault'
+                      ? 'Trong Kho SRS'
+                      : lookupResult?.source === 'ai'
+                        ? 'Phân tích ngữ cảnh AI'
+                        : 'Từ điển miễn phí · 0đ'}
                   </p>
                   {lookupLoading ? (
                     <div className="flex items-center gap-2 text-sm text-slate-600 py-2">
                       <Loader2 className="w-4 h-4 animate-spin text-sky-600" />
-                      Đang tra cứu từ "{lookupWord}"...
+                      Đang tra từ điển miễn phí cho "{lookupWord}"...
                     </div>
                   ) : lookupResult ? (
                     <div className="space-y-1.5">
@@ -975,32 +1370,116 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                       <p className="text-sm font-medium text-slate-800">
                         {lookupResult.meaningVi}
                       </p>
+                      {lookupResult.definitionEn && (
+                        <p className="text-xs text-slate-500 leading-relaxed">
+                          EN: {lookupResult.definitionEn}
+                        </p>
+                      )}
+                      {lookupResult.exampleEn && (
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Ví dụ: "{lookupResult.exampleEn}"
+                          {lookupResult.exampleVi ? ` — ${lookupResult.exampleVi}` : ''}
+                        </p>
+                      )}
+                      {lookupResult.collocations.length > 0 && (
+                        <p className="text-xs text-slate-500">
+                          Từ liên quan / cụm từ: {lookupResult.collocations.join(' · ')}
+                        </p>
+                      )}
                       <p className="text-xs text-amber-800">
                         Mẹo phát âm: {lookupResult.pronunciationTip}
                       </p>
+                      {lookupAiUpgradeError && (
+                        <p className="text-xs text-rose-700">{lookupAiUpgradeError}</p>
+                      )}
                     </div>
                   ) : null}
                 </div>
 
                 {lookupResult && (
-                  <button
-                    type="button"
-                    onClick={handleSaveLookedUpWord}
-                    disabled={lookupSaved || lookupResult.alreadyInVault}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 bg-sky-600 text-white hover:bg-sky-700 disabled:bg-emerald-50 disabled:text-emerald-800 disabled:border disabled:border-emerald-200"
-                  >
-                    {lookupSaved || lookupResult.alreadyInVault ? (
-                      <>
-                        <Check className="w-3.5 h-3.5" />
-                        Đã có trong Kho SRS
-                      </>
-                    ) : (
-                      <>
-                        <BookmarkPlus className="w-3.5 h-3.5" />
-                        Lưu vào Kho SRS
-                      </>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void playDictionaryAudio(
+                          lookupResult.audioUrl,
+                          lookupResult.term,
+                          accent,
+                        )
+                      }
+                      aria-label={`Nghe phát âm từ ${lookupResult.term}`}
+                      title={
+                        lookupResult.audioUrl
+                          ? 'Nghe giọng người thật từ từ điển miễn phí'
+                          : 'Nghe nhanh giọng thiết bị'
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg transition-colors whitespace-nowrap"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      Nghe
+                    </button>
+                    <button
+                      type="button"
+                      disabled={lookupAiLoading}
+                      onClick={async () => {
+                        setLookupAiLoading(true);
+                        try {
+                          await playEnglishSpeech(lookupResult.term, {
+                            mode: 'ai',
+                            voice: 'Kore',
+                            accent,
+                            onFirstAudio: () => setLookupAiLoading(false),
+                          });
+                        } finally {
+                          setLookupAiLoading(false);
+                        }
+                      }}
+                      title="Nghe phát âm bằng giọng AI (tự lưu cache cứng)"
+                      aria-label={`Nghe AI từ ${lookupResult.term}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-600 hover:text-sky-700 hover:bg-sky-50 rounded-lg transition-colors whitespace-nowrap disabled:opacity-60"
+                    >
+                      {lookupAiLoading ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-sky-600" />
+                      ) : (
+                        <Sparkles className="w-3 h-3" />
+                      )}
+                      Nghe AI
+                    </button>
+                    {lookupResult.source !== 'ai' && (
+                      <button
+                        type="button"
+                        disabled={lookupAiUpgradeBusy}
+                        onClick={() => void handleUpgradeLookupWithAi()}
+                        title="Dùng AI giải thích sâu nghĩa của từ trong đúng câu thoại này"
+                        className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium text-slate-700 border border-slate-200 hover:border-sky-300 hover:text-sky-700 hover:bg-sky-50 rounded-lg transition-colors whitespace-nowrap disabled:opacity-60"
+                      >
+                        {lookupAiUpgradeBusy ? (
+                          <Loader2 className="w-3 h-3 animate-spin text-sky-600" />
+                        ) : (
+                          <Sparkles className="w-3 h-3" />
+                        )}
+                        Giải thích ngữ cảnh (AI)
+                      </button>
                     )}
-                  </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveLookedUpWord}
+                      disabled={lookupSaved || lookupResult.alreadyInVault}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap shrink-0 bg-sky-600 text-white hover:bg-sky-700 disabled:bg-emerald-50 disabled:text-emerald-800 disabled:border disabled:border-emerald-200"
+                    >
+                      {lookupSaved || lookupResult.alreadyInVault ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          Đã có trong Kho SRS
+                        </>
+                      ) : (
+                        <>
+                          <BookmarkPlus className="w-3.5 h-3.5" />
+                          Lưu vào Kho SRS
+                        </>
+                      )}
+                    </button>
+                  </div>
                 )}
               </div>
             </section>
@@ -1132,12 +1611,14 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
         <aside className="lg:col-span-5 space-y-6">
           {/* Interactive Script Navigator */}
           <section className="bg-white border border-slate-200 rounded-xl p-5">
-            <div className="flex items-baseline justify-between gap-2 pb-3 border-b border-slate-100">
+            <div className="flex flex-wrap items-baseline justify-between gap-2 pb-3 border-b border-slate-100">
               <h2 className="font-display text-base font-semibold text-slate-950">
                 Kịch bản thoại từng câu
               </h2>
               <span className="text-xs text-slate-500 font-mono tabular-nums">
-                {lines.length} câu
+                {persistedAudioUrl
+                  ? `${lines.length} câu · Cắt từ Podcast (0 gọi AI)`
+                  : `${lines.length} câu · ${cachedLineCount} lưu sẵn · AI ${accent === 'en-GB' ? 'UK' : 'US'}`}
               </span>
             </div>
 
@@ -1149,9 +1630,13 @@ export const ShadowingStudioView: React.FC<ShadowingStudioViewProps> = ({
                     key={line.id}
                     type="button"
                     onClick={() => {
-                      stopPlayback();
-                      setActiveLineIdx(idx);
                       setShadowReport(null);
+                      if (isPlaying) {
+                        void playFromLine(idx);
+                      } else {
+                        stopPlayback();
+                        setActiveLineIdx(idx);
+                      }
                     }}
                     className={`w-full text-left py-3 px-2.5 rounded-lg transition-colors my-0.5 ${
                       active ? 'bg-sky-50' : 'hover:bg-slate-50'

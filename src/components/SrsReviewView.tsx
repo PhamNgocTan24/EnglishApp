@@ -2,7 +2,9 @@ import React, { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
+  Loader2,
   RotateCcw,
+  Sparkles,
   Volume2,
 } from 'lucide-react';
 import type { SrsRating, VocabItem } from '../types/learning';
@@ -13,6 +15,7 @@ import {
   SRS_LEVEL_LABELS,
 } from '../utils/srsEngine';
 import { playEnglishSpeech } from '../lib/audioPlayer';
+import { AccentToggle } from './AccentToggle';
 
 interface SrsReviewViewProps {
   vocab: VocabItem[];
@@ -35,6 +38,7 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
   const [typedInput, setTypedInput] = useState('');
   const [typingChecked, setTypingChecked] = useState<'idle' | 'correct' | 'wrong'>('idle');
   const [speaking, setSpeaking] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
 
   const dueQueue = useMemo(() => getDueVocab(vocab, Date.now()), [vocab]);
   const activeQueue = practiceAllOverride ? vocab : dueQueue;
@@ -51,12 +55,21 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
     };
   }, [currentCard]);
 
-  async function handleSpeak(text: string) {
-    setSpeaking(true);
+  async function handleSpeak(text: string, mode: 'fast' | 'ai' = 'fast') {
+    if (mode === 'ai') {
+      setAiLoading(true);
+    } else {
+      setSpeaking(true);
+    }
     try {
-      await playEnglishSpeech(text, { voice: 'Kore' });
+      await playEnglishSpeech(text, {
+        mode,
+        voice: 'Kore',
+        onFirstAudio: () => setAiLoading(false),
+      });
     } finally {
       setSpeaking(false);
+      setAiLoading(false);
     }
   }
 
@@ -100,46 +113,49 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
           </p>
         </div>
 
-        {/* Interactive Mode Switch */}
-        <div
-          role="tablist"
-          aria-label="Chế độ ôn tập"
-          className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'flashcard'}
-            onClick={() => {
-              setMode('flashcard');
-              setRevealed(false);
-              setTypingChecked('idle');
-            }}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              mode === 'flashcard'
-                ? 'bg-white text-slate-950 shadow-xs'
-                : 'text-slate-600 hover:text-slate-950'
-            }`}
+        {/* Interactive Mode Switch + US/UK Accent Switcher */}
+        <div className="flex flex-wrap items-center gap-2.5 self-start">
+          <AccentToggle />
+          <div
+            role="tablist"
+            aria-label="Chế độ ôn tập"
+            className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
           >
-            Thẻ lật nhanh
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'typing'}
-            onClick={() => {
-              setMode('typing');
-              setRevealed(false);
-              setTypingChecked('idle');
-            }}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              mode === 'typing'
-                ? 'bg-white text-slate-950 shadow-xs'
-                : 'text-slate-600 hover:text-slate-950'
-            }`}
-          >
-            Gõ gợi nhớ chủ động
-          </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'flashcard'}
+              onClick={() => {
+                setMode('flashcard');
+                setRevealed(false);
+                setTypingChecked('idle');
+              }}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                mode === 'flashcard'
+                  ? 'bg-white text-slate-950 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-950'
+              }`}
+            >
+              Thẻ lật nhanh
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'typing'}
+              onClick={() => {
+                setMode('typing');
+                setRevealed(false);
+                setTypingChecked('idle');
+              }}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                mode === 'typing'
+                  ? 'bg-white text-slate-950 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-950'
+              }`}
+            >
+              Gõ gợi nhớ chủ động
+            </button>
+          </div>
         </div>
       </div>
 
@@ -200,16 +216,32 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
               <span>
                 {SRS_LEVEL_LABELS[currentCard.srsLevel]?.title || 'Cấp 1'} · {currentCard.partOfSpeech}
               </span>
-              <button
-                type="button"
-                onClick={() => handleSpeak(currentCard.term)}
-                disabled={speaking}
-                aria-label={`Nghe phát âm từ ${currentCard.term}`}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md transition-colors"
-              >
-                <Volume2 className="w-3.5 h-3.5" />
-                {speaking ? 'Đang phát...' : 'Nghe phát âm'}
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleSpeak(currentCard.term, 'fast')}
+                  aria-label={`Nghe phát âm nhanh từ ${currentCard.term}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md transition-colors whitespace-nowrap"
+                >
+                  <Volume2 className="w-3.5 h-3.5" />
+                  {speaking ? 'Đang phát...' : 'Nghe phát âm'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSpeak(currentCard.term, 'ai')}
+                  disabled={aiLoading}
+                  title="Nghe phát âm bằng giọng Gemini AI bản ngữ (tự lưu cache vào máy)"
+                  aria-label={`Nghe phát âm AI từ ${currentCard.term}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-600 hover:text-sky-700 hover:bg-slate-100 rounded-md transition-colors whitespace-nowrap disabled:opacity-60"
+                >
+                  {aiLoading ? (
+                    <Loader2 className="w-3 h-3 animate-spin text-sky-600" />
+                  ) : (
+                    <Sparkles className="w-3 h-3" />
+                  )}
+                  Nghe AI
+                </button>
+              </div>
             </div>
 
             {mode === 'flashcard' ? (

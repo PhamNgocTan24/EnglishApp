@@ -220,37 +220,40 @@ export async function saveVocabItemsToCloud(uid: string, items: VocabItem[]): Pr
   if (items.length === 0) return;
   const vocabPath = `users/${uid}/vocab`;
   try {
-    const batch = writeBatch(db);
-    for (const item of items.slice(0, 25)) {
-      const safeId = sanitizeId(item.id);
-      const ref = doc(db, vocabPath, safeId);
-      batch.set(ref, {
-        userId: uid,
-        lessonId: sanitizeId(item.lessonId || 'lesson-custom'),
-        term: clampStr(item.term, 120, 'term'),
-        ipa: clampStr(item.ipa, 120),
-        partOfSpeech: clampStr(item.partOfSpeech, 40, 'word'),
-        meaningVi: clampStr(item.meaningVi, 300, 'Nghĩa tiếng Việt'),
-        exampleEn: clampStr(item.exampleEn, 400),
-        exampleVi: clampStr(item.exampleVi, 400),
-        collocations: (item.collocations || [])
-          .map((c) => clampStr(c, 120))
-          .filter(Boolean)
-          .slice(0, 6),
-        pronunciationTip: clampStr(item.pronunciationTip, 300),
-        srsLevel: clampNum(Math.round(item.srsLevel || 1), 1, 5),
-        easeFactor: clampNum(item.easeFactor || 2.5, 1.3, 3.5),
-        intervalMinutes: clampNum(Math.round(item.intervalMinutes || 10), 0, 525600),
-        nextReviewAt: Math.max(0, Math.round(item.nextReviewAt || Date.now())),
-        reviewCount: clampNum(Math.round(item.reviewCount || 0), 0, 100000),
-        source: ['whiteboard', 'shadowing', 'manual', 'seed'].includes(item.source)
-          ? item.source
-          : 'whiteboard',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+    for (let i = 0; i < items.length; i += 25) {
+      const batch = writeBatch(db);
+      const chunk = items.slice(i, i + 25);
+      for (const item of chunk) {
+        const safeId = sanitizeId(item.id);
+        const ref = doc(db, vocabPath, safeId);
+        batch.set(ref, {
+          userId: uid,
+          lessonId: sanitizeId(item.lessonId || 'lesson-custom'),
+          term: clampStr(item.term, 120, 'term'),
+          ipa: clampStr(item.ipa, 120),
+          partOfSpeech: clampStr(item.partOfSpeech, 40, 'word'),
+          meaningVi: clampStr(item.meaningVi, 300, 'Nghĩa tiếng Việt'),
+          exampleEn: clampStr(item.exampleEn, 400),
+          exampleVi: clampStr(item.exampleVi, 400),
+          collocations: (item.collocations || [])
+            .map((c) => clampStr(c, 120))
+            .filter(Boolean)
+            .slice(0, 6),
+          pronunciationTip: clampStr(item.pronunciationTip, 300),
+          srsLevel: clampNum(Math.round(item.srsLevel || 1), 1, 5),
+          easeFactor: clampNum(item.easeFactor || 2.5, 1.3, 3.5),
+          intervalMinutes: clampNum(Math.round(item.intervalMinutes || 10), 0, 525600),
+          nextReviewAt: Math.max(0, Math.round(item.nextReviewAt || Date.now())),
+          reviewCount: clampNum(Math.round(item.reviewCount || 0), 0, 100000),
+          source: ['whiteboard', 'shadowing', 'manual', 'seed'].includes(item.source)
+            ? item.source
+            : 'whiteboard',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
     }
-    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, vocabPath);
   }

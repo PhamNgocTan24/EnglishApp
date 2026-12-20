@@ -26,11 +26,12 @@ import {
   savePodcastAudioToDb,
   type StoredPodcastMeta,
 } from './lib/podcastAudioStore';
-import type { PodcastDurationPreset } from './utils/wavConcat';
+import { resolvePodcastPreset, type PodcastDurationPreset } from './utils/wavConcat';
 import {
   calculateNextReview,
   getDueVocab,
   getTodayDateKey,
+  selectPodcastVocabBySrsPriority,
 } from './utils/srsEngine';
 import {
   buildInstantDraftFromManualEntries,
@@ -55,6 +56,7 @@ import {
   INITIAL_SCANNER_STATE,
   SAMPLE_WHITEBOARD_FALLBACK_DRAFT,
   WhiteboardScannerView,
+  type QueuedScanImage,
   type ScannerWorkspaceState,
 } from './components/WhiteboardScannerView';
 import { SrsReviewView } from './components/SrsReviewView';
@@ -379,70 +381,176 @@ function BoardLingoApp() {
     return lessonId;
   }
 
-  // Background-safe Photo Scan Runner
+  // Background-safe Multi-Image Photo Scan Runner (processes sequentially & merges live)
   async function runPhotoScan(override?: {
-    imageBase64: string;
-    mimeType: string;
+    images?: QueuedScanImage[];
     noteContext?: string;
     allowSampleFallback?: boolean;
   }) {
     const current = scannerStateRef.current;
-    const payloadB64 = override?.imageBase64 || current.imageBase64;
-    const payloadMime = override?.mimeType || current.mimeType;
-    const payloadContext = override?.noteContext ?? current.noteContext;
+    const queue = (override?.images || current.images).filter(
+      (img) => typeof img.imageBase64 === 'string' && img.imageBase64.length > 0,
+    );
+    const payloadContext = (override?.noteContext ?? current.noteContext).trim() || undefined;
 
-    if (!payloadB64) {
+    if (queue.length === 0) {
       setScannerState((prev) => ({
         ...prev,
-        scanError: 'Hãy chọn hoặc kéo thả một bức ảnh bảng học trước khi quét.',
+        scanError: 'Hãy chọn hoặc kéo thả ít nhất một bức ảnh bảng học trước khi quét.',
       }));
       return;
     }
 
+    const totalImages = queue.length;
+    let accumulatedDraft: ScannedWhiteboardDraft | null = null;
+    let completedCount = 0;
+    let failedCount = 0;
+
     setScannerState((prev) => ({
       ...prev,
+      draft: null,
+      selectedIndices: [],
       scanBusy: true,
-      scanBusyLabel: 'Đang nhận diện chữ viết bảng & tạo thẻ phát âm IPA...',
+      scanBusyLabel:
+        totalImages > 1
+          ? `Đang quét ảnh 1/${totalImages} bằng AI...`
+          : 'Đang nhận diện chữ viết bảng & tạo thẻ phát âm IPA...',
+      batchProgress:
+        totalImages > 1
+          ? {
+              completedItems: 0,
+              totalItems: totalImages,
+              currentBatch: 1,
+              totalBatches: totalImages,
+              unitLabel: 'ảnh',
+            }
+          : null,
+      images: (override?.images || prev.images).map((img) => ({
+        ...img,
+        status: 'ready',
+        extractedCount: undefined,
+        error: undefined,
+      })),
       scanError: null,
       saveNotice: null,
       savedLessonId: null,
     }));
 
     try {
-      const extracted = await scanWhiteboardImage({
-        imageBase64: payloadB64,
-        mimeType: payloadMime,
-        noteContext: payloadContext.trim() || undefined,
-      });
-      setScannerState((prev) => ({
-        ...prev,
-        draft: extracted,
-        selectedIndices: extracted.vocabulary.map((_, idx) => idx),
-      }));
-      if (activeTabRef.current !== 'scan') {
+      for (let idx = 0; idx < queue.length; idx++) {
+        const target = queue[idx];
+        setScannerState((prev) => ({
+          ...prev,
+          scanBusyLabel:
+            totalImages > 1
+              ? `Đang quét ảnh ${idx + 1}/${totalImages} (${completedCount}/${totalImages} ảnh xong)...`
+              : 'Đang nhận diện chữ viết bảng & tạo thẻ phát âm IPA...',
+          batchProgress:
+            totalImages > 1
+              ? {
+                  completedItems: completedCount,
+                  totalItems: totalImages,
+                  currentBatch: idx + 1,
+                  totalBatches: totalImages,
+                  unitLabel: 'ảnh',
+                }
+              : null,
+          images: prev.images.map((img) =>
+            img.id === target.id ? { ...img, status: 'scanning' } : img,
+          ),
+        }));
+
+        try {
+          const extracted = await scanWhiteboardImage({
+            imageBase64: target.imageBase64!,
+            mimeType: target.mimeType || 'image/jpeg',
+            noteContext: payloadContext,
+          });
+
+          accumulatedDraft = mergeEnrichedBatchDraft(accumulatedDraft, extracted);
+          completedCount += 1;
+
+          const nextDraft = accumulatedDraft;
+          const nextCompleted = completedCount;
+          setScannerState((prev) => ({
+            ...prev,
+            draft: nextDraft,
+            selectedIndices: nextDraft.vocabulary.map((_, i) => i),
+            batchProgress:
+              totalImages > 1
+                ? {
+                    completedItems: nextCompleted,
+                    totalItems: totalImages,
+                    currentBatch: idx + 1,
+                    totalBatches: totalImages,
+                    unitLabel: 'ảnh',
+                  }
+                : null,
+            images: prev.images.map((img) =>
+              img.id === target.id
+                ? {
+                    ...img,
+                    status: 'done',
+                    extractedCount: extracted.vocabulary.length,
+                  }
+                : img,
+            ),
+          }));
+        } catch (err) {
+          failedCount += 1;
+          const errMsg = err instanceof Error ? err.message : 'Không thể phân tích ảnh bảng.';
+          if (override?.allowSampleFallback && totalImages === 1) {
+            setScannerState((prev) => ({
+              ...prev,
+              draft: SAMPLE_WHITEBOARD_FALLBACK_DRAFT,
+              selectedIndices: SAMPLE_WHITEBOARD_FALLBACK_DRAFT.vocabulary.map((_, i) => i),
+              images: prev.images.map((img) =>
+                img.id === target.id
+                  ? {
+                      ...img,
+                      status: 'done',
+                      extractedCount: SAMPLE_WHITEBOARD_FALLBACK_DRAFT.vocabulary.length,
+                    }
+                  : img,
+              ),
+              scanError: `Lưu ý: Máy chủ AI đang bận (${errMsg}), đã hiển thị bản trích xuất chuẩn của ảnh bảng mẫu để bạn trải nghiệm ngay.`,
+            }));
+            return;
+          }
+
+          setScannerState((prev) => ({
+            ...prev,
+            images: prev.images.map((img) =>
+              img.id === target.id ? { ...img, status: 'error', error: errMsg } : img,
+            ),
+          }));
+        }
+      }
+
+      if (failedCount > 0) {
+        setScannerState((prev) => ({
+          ...prev,
+          scanError:
+            failedCount === totalImages
+              ? 'Không thể phân tích các ảnh đã chọn lúc này. Vui lòng thử lại hoặc chuyển sang Nhập nhanh bằng tay.'
+              : `Đã quét thành công ${totalImages - failedCount}/${totalImages} ảnh và gộp tự động từ vựng (${failedCount} ảnh gặp lỗi tạm thời).`,
+        }));
+      }
+
+      if (accumulatedDraft && activeTabRef.current !== 'scan') {
         setBgNotice({
           id: `scan-${Date.now()}`,
-          message: `AI đã quét xong ảnh bảng (${extracted.vocabulary.length} từ vựng sẵn sàng lưu).`,
+          message: `AI đã quét xong ${totalImages - failedCount}/${totalImages} ảnh bảng (${accumulatedDraft.vocabulary.length} từ vựng sẵn sàng lưu).`,
           targetTab: 'scan',
           actionLabel: 'Xem kết quả quét',
         });
       }
-    } catch (err) {
-      if (override?.allowSampleFallback) {
-        setScannerState((prev) => ({
-          ...prev,
-          draft: SAMPLE_WHITEBOARD_FALLBACK_DRAFT,
-          selectedIndices: SAMPLE_WHITEBOARD_FALLBACK_DRAFT.vocabulary.map((_, idx) => idx),
-          scanError: `Lưu ý: Máy chủ AI đang bận (${err instanceof Error ? err.message : 'lỗi kết nối'}), đã hiển thị bản trích xuất chuẩn của ảnh bảng mẫu để bạn trải nghiệm ngay.`,
-        }));
-      } else {
-        setScannerState((prev) => ({
-          ...prev,
-          scanError: err instanceof Error ? err.message : 'Không thể phân tích ảnh bảng.',
-        }));
-      }
     } finally {
-      setScannerState((prev) => ({ ...prev, scanBusy: false }));
+      setScannerState((prev) => ({
+        ...prev,
+        scanBusy: false,
+        batchProgress: null,
+      }));
     }
   }
 
@@ -671,30 +779,41 @@ function BoardLingoApp() {
 
   // Background-safe Server-Owned Podcast Generator (AI writes script & voices directly on server -> saved to IndexedDB)
   async function handleGenerateShadowingEpisode(params: {
-    topic: string;
+    topic?: string;
     level: CefrLevel;
-    sceneKey: SceneKey;
+    sceneKey?: SceneKey;
     durationPreset: PodcastDurationPreset;
     synthesizeAudio: boolean;
+    selectedVocab?: Array<{ term: string; meaningVi?: string }>;
   }): Promise<StudyLesson | null> {
     if (vocab.length === 0) {
       setEpisodeGenError('Kho từ vựng đang trống. Hãy quét ảnh bảng hoặc thêm từ trước.');
       return null;
     }
 
+    const presetCfg = resolvePodcastPreset(params.durationPreset);
+    const chosenTerms =
+      params.selectedVocab && params.selectedVocab.length > 0
+        ? params.selectedVocab.slice(0, Math.max(15, presetCfg.targetVocabCount))
+        : selectPodcastVocabBySrsPriority(vocab, presetCfg.targetVocabCount).selected.map((v) => ({
+            term: v.term,
+            meaningVi: v.meaningVi,
+          }));
+
+    const trimmedTopic = params.topic?.trim() || undefined;
+
     setEpisodeGenBusy(true);
-    setEpisodeGenProgress('AI trên máy chủ đang khởi tạo kịch bản Podcast...');
+    setEpisodeGenProgress(
+      trimmedTopic
+        ? `AI trên máy chủ đang lên kịch bản Podcast ${presetCfg.approxMinutesLabel} (${chosenTerms.length} từ SRS)...`
+        : `AI trên máy chủ đang tự nghĩ tình huống vui & nối ${chosenTerms.length} từ SRS...`,
+    );
     setEpisodeGenError(null);
     try {
-      const terms = vocab.slice(0, 10).map((v) => ({
-        term: v.term,
-        meaningVi: v.meaningVi,
-      }));
-
       const result = await createPodcastOnServer(
         {
-          vocabTerms: terms,
-          topic: params.topic,
+          vocabTerms: chosenTerms,
+          topic: trimmedTopic,
           level: params.level,
           sceneKey: params.sceneKey,
           durationPreset: params.durationPreset,
@@ -742,6 +861,7 @@ function BoardLingoApp() {
             durationSec: result.audio.durationSec,
             sizeBytes: blob.size || result.audio.sizeBytes,
             durationPreset: params.durationPreset,
+            lineRanges: result.audio.lineRanges,
             createdAtMs: nowMs,
           });
           setCachedPodcastMeta((prev) => ({
@@ -813,6 +933,7 @@ function BoardLingoApp() {
         mimeType: audio.mimeType || 'audio/wav',
         durationSec: audio.durationSec,
         sizeBytes: blob.size || audio.sizeBytes,
+        lineRanges: audio.lineRanges,
         createdAtMs: nowMs,
       });
 
@@ -944,7 +1065,9 @@ function BoardLingoApp() {
                   {scannerState.savingBusy
                     ? 'AI đang lưu từ vựng & tạo bài hội thoại chạy ngầm — bạn cứ học tiếp bình thường.'
                     : scannerState.batchProgress
-                      ? `AI đang bổ sung từ vựng chạy ngầm (Đợt ${scannerState.batchProgress.currentBatch}/${scannerState.batchProgress.totalBatches} · ${scannerState.batchProgress.completedItems}/${scannerState.batchProgress.totalItems} từ)`
+                      ? scannerState.batchProgress.unitLabel === 'ảnh'
+                        ? `AI đang quét nhiều ảnh chạy ngầm (Ảnh ${scannerState.batchProgress.currentBatch}/${scannerState.batchProgress.totalBatches} · ${scannerState.batchProgress.completedItems}/${scannerState.batchProgress.totalItems} ảnh xong)`
+                        : `AI đang bổ sung từ vựng chạy ngầm (Đợt ${scannerState.batchProgress.currentBatch}/${scannerState.batchProgress.totalBatches} · ${scannerState.batchProgress.completedItems}/${scannerState.batchProgress.totalItems} từ)`
                       : `${scannerState.scanBusyLabel} (chạy ngầm, không mất dữ liệu khi chuyển tab)`}
                 </span>
               </div>

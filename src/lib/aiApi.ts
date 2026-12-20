@@ -6,6 +6,7 @@ import type {
   ShadowScoreReport,
 } from '../types/learning';
 import type { PodcastDurationPreset } from '../utils/wavConcat';
+import type { LineSampleRange } from '../utils/audioBatchSplit';
 
 export interface AiJobProgress {
   stage: 'script' | 'audio';
@@ -20,6 +21,7 @@ export interface PodcastAudioResult {
   mimeType: string;
   durationSec: number;
   sizeBytes: number;
+  lineRanges?: LineSampleRange[];
 }
 
 export interface GeneratedLessonPayload {
@@ -214,6 +216,7 @@ export async function fetchPodcastAudioBlob(audioUrl: string): Promise<Blob> {
 export function fetchTtsWord(payload: {
   text: string;
   voice?: 'Kore' | 'Puck' | 'Charon' | 'Fenrir' | 'Zephyr';
+  accent?: 'en-US' | 'en-GB';
   style?: string;
 }): Promise<{ audioBase64: string; mimeType: string }> {
   return postJson('/api/ai/tts-word', payload);
@@ -232,6 +235,38 @@ export function scoreShadowingAttempt(payload: {
   spokenText?: string;
 }): Promise<ShadowScoreReport> {
   return postJson<ShadowScoreReport>('/api/ai/shadow-score', payload);
+}
+
+export interface FreeDictionaryLookupResult {
+  term: string;
+  ipa: string;
+  partOfSpeech: string;
+  meaningVi: string;
+  definitionEn?: string;
+  exampleEn: string;
+  exampleVi: string;
+  collocations: string[];
+  pronunciationTip: string;
+  audioUrl?: string;
+  source: 'dictionary';
+}
+
+export async function lookupWordFreeDictionary(params: {
+  word: string;
+  accent?: 'en-US' | 'en-GB';
+}): Promise<FreeDictionaryLookupResult> {
+  const qs = new URLSearchParams({
+    word: params.word,
+    accent: params.accent || 'en-US',
+  });
+  const res = await fetch(`/api/dictionary/lookup?${qs.toString()}`, {
+    method: 'GET',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Không tìm thấy từ trong từ điển.');
+  }
+  return data as FreeDictionaryLookupResult;
 }
 
 export function lookupWordWithAi(payload: {

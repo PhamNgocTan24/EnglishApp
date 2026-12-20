@@ -3,8 +3,10 @@ import {
   ArrowRight,
   Camera,
   Headphones,
+  Loader2,
   Plus,
   Search,
+  Sparkles,
   Trash2,
   Volume2,
 } from 'lucide-react';
@@ -18,6 +20,7 @@ import {
 import { SAMPLE_WHITEBOARD_IMAGE } from '../data/seedData';
 import { playEnglishSpeech } from '../lib/audioPlayer';
 import type { AppTab } from './TopNav';
+import { AccentToggle } from './AccentToggle';
 
 interface DashboardViewProps {
   profile: UserProfile;
@@ -50,6 +53,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<VaultFilter>('all');
   const [speakingId, setSpeakingId] = useState<string | null>(null);
+  const [aiSpeakingId, setAiSpeakingId] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
 
   // Manual add form state
@@ -83,12 +87,21 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     });
   }, [vocab, filter, searchQuery, nowMs]);
 
-  async function handleSpeak(item: VocabItem) {
-    setSpeakingId(item.id);
+  async function handleSpeak(item: VocabItem, mode: 'fast' | 'ai' = 'fast') {
+    if (mode === 'ai') {
+      setAiSpeakingId(item.id);
+    } else {
+      setSpeakingId(item.id);
+    }
     try {
-      await playEnglishSpeech(item.term, { voice: 'Kore' });
+      await playEnglishSpeech(item.term, {
+        mode,
+        voice: 'Kore',
+        onFirstAudio: () => setAiSpeakingId((curr) => (curr === item.id ? null : curr)),
+      });
     } finally {
-      setSpeakingId(null);
+      setSpeakingId((curr) => (curr === item.id ? null : curr));
+      setAiSpeakingId((curr) => (curr === item.id ? null : curr));
     }
   }
 
@@ -356,6 +369,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
+            <AccentToggle />
             <button
               type="button"
               onClick={() => setShowAddForm((prev) => !prev)}
@@ -560,16 +574,30 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
-                      onClick={() => handleSpeak(item)}
-                      disabled={speakingId === item.id}
+                      onClick={() => handleSpeak(item, 'fast')}
                       aria-label={`Nghe phát âm từ ${item.term}`}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap"
                     >
                       <Volume2 className="w-3.5 h-3.5" />
                       {speakingId === item.id ? 'Đang đọc...' : 'Nghe'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSpeak(item, 'ai')}
+                      disabled={aiSpeakingId === item.id}
+                      title="Nghe phát âm chuẩn bằng giọng AI (tự lưu cache vào máy)"
+                      aria-label={`Nghe AI từ ${item.term}`}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-500 hover:text-sky-700 hover:bg-sky-50 rounded-md transition-colors whitespace-nowrap disabled:opacity-60"
+                    >
+                      {aiSpeakingId === item.id ? (
+                        <Loader2 className="w-3 h-3 animate-spin text-sky-600" />
+                      ) : (
+                        <Sparkles className="w-3 h-3" />
+                      )}
+                      Nghe AI
                     </button>
                     <button
                       type="button"

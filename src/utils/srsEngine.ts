@@ -83,6 +83,88 @@ export function getDueVocab(items: VocabItem[], nowMs: number = Date.now()): Voc
     });
 }
 
+function shuffleWithRng<T>(arr: T[], randomFn: () => number): T[] {
+  const out = [...arr];
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(randomFn() * (i + 1));
+    [out[i], out[j]] = [out[j], out[i]];
+  }
+  return out;
+}
+
+export interface PodcastVocabSelection {
+  selected: VocabItem[];
+  dueCount: number;
+  fillerCount: number;
+}
+
+/**
+ * Selects target vocabulary for a Podcast based on SRS review urgency.
+ * Prioritizes due cards (lowest SRS level first, randomized within each level),
+ * then fills remaining slots with upcoming lowest-level cards if needed.
+ */
+export function selectPodcastVocabBySrsPriority(
+  items: VocabItem[],
+  targetCount: number,
+  nowMs: number = Date.now(),
+  randomFn: () => number = Math.random,
+): PodcastVocabSelection {
+  const safeTarget = Math.max(0, Math.floor(targetCount));
+  if (safeTarget === 0 || items.length === 0) {
+    return { selected: [], dueCount: 0, fillerCount: 0 };
+  }
+
+  // Deduplicate by case-insensitive term while keeping the most urgent copy
+  const byTerm = new Map<string, VocabItem>();
+  for (const item of items) {
+    const key = item.term.trim().toLowerCase();
+    if (!key) continue;
+    const prev = byTerm.get(key);
+    if (!prev) {
+      byTerm.set(key, item);
+      continue;
+    }
+    const prevDue = prev.nextReviewAt <= nowMs;
+    const currDue = item.nextReviewAt <= nowMs;
+    if ((currDue && !prevDue) || (currDue === prevDue && item.srsLevel < prev.srsLevel)) {
+      byTerm.set(key, item);
+    }
+  }
+
+  const bucketByLevelAndShuffle = (pool: VocabItem[]): VocabItem[] => {
+    const levels = new Map<number, VocabItem[]>();
+    for (const item of pool) {
+      const lvl = clamp(Math.round(item.srsLevel || 1), 1, 5);
+      const list = levels.get(lvl) || [];
+      list.push(item);
+      levels.set(lvl, list);
+    }
+    const orderedLevels = Array.from(levels.keys()).sort((a, b) => a - b);
+    const result: VocabItem[] = [];
+    for (const lvl of orderedLevels) {
+      result.push(...shuffleWithRng(levels.get(lvl) || [], randomFn));
+    }
+    return result;
+  };
+
+  const uniqueItems = Array.from(byTerm.values());
+  const duePool = uniqueItems.filter((item) => item.nextReviewAt <= nowMs);
+  const upcomingPool = uniqueItems.filter((item) => item.nextReviewAt > nowMs);
+
+  const prioritizedDue = bucketByLevelAndShuffle(duePool);
+  const prioritizedUpcoming = bucketByLevelAndShuffle(upcomingPool);
+
+  const pickedDue = prioritizedDue.slice(0, safeTarget);
+  const neededFiller = Math.max(0, safeTarget - pickedDue.length);
+  const pickedFiller = neededFiller > 0 ? prioritizedUpcoming.slice(0, neededFiller) : [];
+
+  return {
+    selected: [...pickedDue, ...pickedFiller],
+    dueCount: pickedDue.length,
+    fillerCount: pickedFiller.length,
+  };
+}
+
 export function getMemoryDistribution(items: VocabItem[]): Array<{ level: number; count: number; percent: number }> {
   const counts = [0, 0, 0, 0, 0];
   for (const item of items) {

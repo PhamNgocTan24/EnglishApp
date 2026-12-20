@@ -5,6 +5,7 @@ import {
   formatIntervalVi,
   getDueVocab,
   getMemoryDistribution,
+  selectPodcastVocabBySrsPriority,
 } from './srsEngine';
 import type { VocabItem } from '../types/learning';
 
@@ -100,4 +101,51 @@ test('formatIntervalVi formats minutes, hours, and days naturally', () => {
   assert.equal(formatIntervalVi(10), '10 phút');
   assert.equal(formatIntervalVi(720), '12 giờ');
   assert.equal(formatIntervalVi(1440 * 3), '3 ngày');
+});
+
+test('selectPodcastVocabBySrsPriority prioritizes due low-level words, deduplicates, and fills from weakest upcoming cards', () => {
+  const mk = (id: string, term: string, srsLevel: number, nextReviewAt: number): VocabItem => ({
+    id,
+    userId: 'u1',
+    lessonId: 'l1',
+    term,
+    ipa: '/t/',
+    partOfSpeech: 'noun',
+    meaningVi: 'nghĩa',
+    exampleEn: 'ex',
+    exampleVi: 'vd',
+    collocations: [],
+    pronunciationTip: '',
+    srsLevel,
+    easeFactor: 2.5,
+    intervalMinutes: 10,
+    nextReviewAt,
+    reviewCount: 0,
+    source: 'seed',
+    createdAtMs: baseNow,
+    updatedAtMs: baseNow,
+  });
+
+  const pool = [
+    mk('1', 'Deadline', 1, baseNow - 5000),
+    mk('2', 'deadline', 3, baseNow + 10000), // duplicate term, less urgent
+    mk('3', 'collaborate', 2, baseNow - 2000),
+    mk('4', 'feedback', 1, baseNow - 1000),
+    mk('5', 'mentor', 4, baseNow + 60000),
+    mk('6', 'budget', 2, baseNow + 60000),
+  ];
+
+  // Deterministic rng returning 0 so ordering within each bucket is predictable
+  const result = selectPodcastVocabBySrsPriority(pool, 4, baseNow, () => 0);
+
+  assert.equal(result.selected.length, 4);
+  assert.equal(result.dueCount, 3);
+  assert.equal(result.fillerCount, 1);
+
+  const terms = result.selected.map((i) => i.term.toLowerCase());
+  // All 3 due items chosen first (level 1 before level 2), then lowest upcoming level (budget lvl 2 before mentor lvl 4)
+  assert.ok(terms.slice(0, 2).includes('deadline'));
+  assert.ok(terms.slice(0, 2).includes('feedback'));
+  assert.equal(terms[2], 'collaborate');
+  assert.equal(terms[3], 'budget');
 });

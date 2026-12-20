@@ -8,10 +8,13 @@ import {
   resolvePodcastPreset,
 } from './wavConcat.ts';
 
-test('resolvePodcastPreset maps 1m, 3m, and 5m within Firestore 24-line cap', () => {
+test('resolvePodcastPreset maps 1m, 3m, and 5m within Firestore 24-line and 15-word caps', () => {
   assert.equal(resolvePodcastPreset('1m').targetLines, 8);
+  assert.equal(resolvePodcastPreset('1m').targetVocabCount, 6);
   assert.equal(resolvePodcastPreset('3m').targetLines, 16);
+  assert.equal(resolvePodcastPreset('3m').targetVocabCount, 10);
   assert.equal(resolvePodcastPreset('5m').targetLines, 24);
+  assert.equal(resolvePodcastPreset('5m').targetVocabCount, 15);
   assert.equal(resolvePodcastPreset('unknown').preset, '1m');
 });
 

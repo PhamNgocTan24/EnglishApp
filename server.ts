@@ -6,10 +6,21 @@ import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { scoreShadowAttempt } from './src/utils/shadowScoring.ts';
 import {
+  buildWavFromPcm,
   chunkDialogueForTts,
   concatenateWavBuffers,
+  parseWavBuffer,
   resolvePodcastPreset,
 } from './src/utils/wavConcat.ts';
+import {
+  computeBatchLineSampleRanges,
+  splitBatchPcmIntoLines,
+  type LineSampleRange,
+} from './src/utils/audioBatchSplit.ts';
+import {
+  generateVietnamesePronunciationTip,
+  getLemmaCandidates,
+} from './src/utils/dictionaryHelpers.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -286,6 +297,45 @@ async function startServer() {
   }
   const podcastAudioCache = new Map<string, CachedAudioEntry>();
 
+  // L3 Server-Side Warm Cache for single-line / word Raw PCM (24kHz 16-bit LE) clips
+  interface CachedTtsPcmEntry {
+    pcm: Buffer;
+    createdAtMs: number;
+  }
+  const ttsPcmWarmCache = new Map<string, CachedTtsPcmEntry>();
+  const MAX_SERVER_TTS_PCM_CACHE = 120;
+  const TTS_PCM_CACHE_TTL_MS = 60 * 60 * 1000;
+
+  function buildServerTtsCacheKey(accent: string, voice: string, text: string): string {
+    return `${accent}::${voice}::${text.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+  }
+
+  function getWarmTtsPcm(key: string): Buffer | null {
+    const entry = ttsPcmWarmCache.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.createdAtMs > TTS_PCM_CACHE_TTL_MS) {
+      ttsPcmWarmCache.delete(key);
+      return null;
+    }
+    // Refresh LRU position
+    ttsPcmWarmCache.delete(key);
+    ttsPcmWarmCache.set(key, entry);
+    return entry.pcm;
+  }
+
+  function setWarmTtsPcm(key: string, pcm: Buffer): void {
+    if (pcm.byteLength === 0 || pcm.byteLength > 2 * 1024 * 1024) return;
+    if (ttsPcmWarmCache.has(key)) {
+      ttsPcmWarmCache.delete(key);
+    }
+    ttsPcmWarmCache.set(key, { pcm, createdAtMs: Date.now() });
+    while (ttsPcmWarmCache.size > MAX_SERVER_TTS_PCM_CACHE) {
+      const oldestKey = ttsPcmWarmCache.keys().next().value;
+      if (!oldestKey) break;
+      ttsPcmWarmCache.delete(oldestKey);
+    }
+  }
+
   function pruneOldJobs() {
     const cutoff = Date.now() - 25 * 60 * 1000;
     for (const [id, job] of aiJobs.entries()) {
@@ -293,6 +343,10 @@ async function startServer() {
     }
     for (const [id, audio] of podcastAudioCache.entries()) {
       if (audio.createdAtMs < cutoff) podcastAudioCache.delete(id);
+    }
+    const ttsCutoff = Date.now() - TTS_PCM_CACHE_TTL_MS;
+    for (const [key, entry] of ttsPcmWarmCache.entries()) {
+      if (entry.createdAtMs < ttsCutoff) ttsPcmWarmCache.delete(key);
     }
     // Keep cache bounded to 20 most recent podcast audio files in memory
     if (podcastAudioCache.size > 20) {
@@ -476,35 +530,62 @@ Hãy bổ sung đầy đủ thông tin học thuật chuẩn xác cho TẤT CẢ
     }
 
     const presetCfg = resolvePodcastPreset(durationPreset);
-    const termList = vocabTerms
-      .slice(0, 14)
-      .map((v) => `${v.term}${v.meaningVi ? ` (${v.meaningVi})` : ''}`)
-      .join(', ');
+    const maxVocabForPreset = Math.max(15, presetCfg.targetVocabCount);
+    const normalizedVocab = vocabTerms
+      .filter((v) => v && typeof v.term === 'string' && v.term.trim().length > 0)
+      .slice(0, maxVocabForPreset);
+
+    const formatTermList = (items: Array<{ term: string; meaningVi?: string }>) =>
+      items.map((v) => `${v.term.trim()}${v.meaningVi ? ` (${v.meaningVi.trim()})` : ''}`).join(', ');
+
+    const allTermList = formatTermList(normalizedVocab);
+    const hasCustomTopic = typeof topic === 'string' && topic.trim().length > 0;
+    const customTopic = hasCustomTopic ? topic!.trim() : '';
 
     const [minWords, maxWords] = presetCfg.wordsPerLineRange;
     const isTwoPartScript = presetCfg.targetLines >= 20;
     const firstPartCount = isTwoPartScript ? 12 : presetCfg.targetLines;
 
+    const part1Vocab = isTwoPartScript && normalizedVocab.length > 8
+      ? normalizedVocab.slice(0, Math.ceil(normalizedVocab.length / 2))
+      : normalizedVocab;
+    const part2Vocab = isTwoPartScript && normalizedVocab.length > 8
+      ? normalizedVocab.slice(Math.ceil(normalizedVocab.length / 2))
+      : normalizedVocab;
+
     onProgress?.({
       stage: 'script',
       message: isTwoPartScript
-        ? `AI đang viết kịch bản Podcast ${presetCfg.approxMinutesLabel} (Phần 1/2)...`
-        : `AI đang viết kịch bản Podcast ${presetCfg.approxMinutesLabel} (${presetCfg.targetLines} lượt thoại)...`,
+        ? `AI đang lên ý tưởng & viết kịch bản Podcast ${presetCfg.approxMinutesLabel} (Phần 1/2 · ${normalizedVocab.length} từ SRS)...`
+        : hasCustomTopic
+          ? `AI đang viết kịch bản Podcast ${presetCfg.approxMinutesLabel} (${normalizedVocab.length} từ SRS)...`
+          : `AI đang tự nghĩ tình huống hài hước & viết Podcast ${presetCfg.approxMinutesLabel} (${normalizedVocab.length} từ SRS)...`,
       completedSteps: 0,
       totalSteps: isTwoPartScript ? 2 : 1,
     });
 
-    const promptPart1 = `Tạo một bài Podcast hội thoại tiếng Anh tự nhiên giữa 2 host "Alex" và "Maya" cho người học Việt Nam.
-Chủ đề: ${topic || 'Giao tiếp thực tế'}
-Trình độ CEFR: ${level || 'B1'}
-Thời lượng mục tiêu: ${presetCfg.approxMinutesLabel}${isTwoPartScript ? ' (Phần 1/2: Mở đầu, dẫn dắt câu chuyện và thảo luận ý chính)' : ''}.
-Bắt buộc lồng ghép tự nhiên các từ vựng sau vào hội thoại: ${termList}.
+    const scenarioInstruction = hasCustomTopic
+      ? `Bối cảnh / Tình huống người dùng yêu cầu: "${customTopic}". Hãy bám sát bối cảnh này và biến nó thành một tập Podcast duyên dáng, có duyên, dễ nghe.`
+      : `Người dùng ĐỂ TRỐNG bối cảnh để bạn toàn quyền sáng tạo! Hãy TỰ NGHĨ MỘT TÌNH HUỐNG đời thường thú vị, bất ngờ hoặc hơi hài hước (ví dụ: chuyện dở khóc dở cười ở công ty, buổi đi chơi/du lịch gặp sự cố vui, một cuộc tranh luận lầy lội ở quán cà phê, hoặc một kế hoạch "cháy" hài hước) giúp kết nối TẤT CẢ các từ vựng dưới đây — KỂ CẢ KHI chúng thuộc nhiều lĩnh vực hoàn toàn khác nhau — thành MỘT câu chuyện thống nhất, hợp lý và cực kỳ đáng nhớ!`;
 
-Yêu cầu:
-- BẮT BUỘC mọi phần tiếng Việt (textVi, summaryVi, grammarNotes) viết tiếng Việt có ĐẦY ĐỦ dấu thanh chuẩn UTF-8.
-- Tạo đúng ${firstPartCount} lượt thoại tự nhiên như Podcast bản ngữ (mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh, có phản ứng tự nhiên xen kẽ giữa Alex và Maya).
-- Với mỗi lượt thoại cung cấp: speaker ("Alex" hoặc "Maya"), textEn, textVi, ipaFocus (1 cụm từ quan trọng kèm IPA), durationSec (số giây ước tính khoảng ${Math.max(4, presetCfg.defaultLineDurationSec - 3)}–${presetCfg.defaultLineDurationSec + 4}).
-- Cung cấp title (tiếng Anh ngắn gọn), summaryVi (tóm tắt tiếng Việt 1–2 câu), grammarNotes (2–3 cấu trúc hay trong bài).`;
+    const promptPart1 = `Bạn là biên kịch Podcast học tiếng Anh hàng đầu (phong cách trò chuyện hóm hỉnh, đời thường, tung hứng thông minh như hai người bạn thân "Alex" và "Maya" nói chuyện với khán giả Việt Nam).
+${scenarioInstruction}
+Trình độ CEFR: ${level || 'B1'}
+Thời lượng mục tiêu: ${presetCfg.approxMinutesLabel}${isTwoPartScript ? ' (Phần 1/2: Mở màn lôi cuốn, thiết lập tình huống hài hước và tung hứng ý chính)' : ''}.
+Bắt buộc lồng ghép TỰ NHIÊN các từ vựng sau vào mạch chuyện (KHÔNG liệt kê gượng ép, mỗi từ phải nằm đúng ngữ cảnh để người nghe tự hiểu nghĩa qua câu chuyện): ${formatTermList(part1Vocab)}.
+
+Yêu cầu chất lượng kịch bản:
+- Câu chuyện phải có mở đầu gây tò mò, sự tung hứng vui vẻ/hài hước nhẹ nhàng, phản ứng chân thực ("No way!", "Hold on...", "Wait a second...", cười đùa tự nhiên), và kết thúc có dư vị (nếu là bài trọn gói 1 phần).
+- Nếu các từ vựng khác lĩnh vực, hãy dùng cách ví von thông minh, tình huống trớ trêu hoặc chuyển cảnh duyên dáng để nối chúng lại cực kỳ logic — tuyệt đối không nói lan man rời rạc.
+- BẮT BUỘC mọi phần tiếng Việt (topic, textVi, summaryVi, grammarNotes) viết tiếng Việt có ĐẦY ĐỦ dấu thanh chuẩn UTF-8.
+- Tạo đúng ${firstPartCount} lượt thoại tự nhiên (mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh, xen kẽ Alex và Maya).
+- Với mỗi lượt thoại cung cấp: speaker ("Alex" hoặc "Maya"), textEn, textVi, ipaFocus (1 cụm từ mục tiêu kèm IPA), durationSec (số giây ước tính khoảng ${Math.max(4, presetCfg.defaultLineDurationSec - 3)}–${presetCfg.defaultLineDurationSec + 4}).
+- Cung cấp:
+  - title (tiêu đề tiếng Anh cuốn hút, ngắn gọn, thể hiện tình huống câu chuyện)
+  - topic (${hasCustomTopic ? `giữ sát "${customTopic}"` : 'tên tình huống ngắn gọn bằng tiếng Việt 4–8 chữ bạn vừa nghĩ ra'})
+  - sceneKey (chọn bối cảnh gần nhất: "office", "coffee", hoặc "airport")
+  - summaryVi (tóm tắt tiếng Việt ngắn 1–2 câu nêu rõ tình huống vui của tập Podcast)
+  - grammarNotes (2–3 cấu trúc/idiom hay xuất hiện trong bài).`;
 
     const interaction1 = await createTextInteractionResilient({
       input: promptPart1,
@@ -548,7 +629,7 @@ Yêu cầu:
       ? data.dialogueLines.slice(0, firstPartCount)
       : [];
 
-    // For 5-minute (24-turn) podcasts, generate Part 2 smoothly continuing Part 1 so nothing truncates
+    // For 5-minute (24-turn) podcasts, generate Part 2 smoothly continuing Part 1 so all 15 words are woven in naturally
     if (isTwoPartScript && allRawLines.length > 0) {
       const remainingCount = presetCfg.targetLines - allRawLines.length;
       if (remainingCount > 0) {
@@ -566,12 +647,13 @@ Yêu cầu:
         const nextSpeaker =
           allRawLines[allRawLines.length - 1]?.speaker === 'Alex' ? 'Maya' : 'Alex';
 
-        const promptPart2 = `Tiếp nối mạch Podcast "${data.title}" giữa Alex và Maya (trình độ ${level || 'B1'}, chủ đề ${topic || data.topic}).
+        const promptPart2 = `Tiếp nối mạch Podcast vui nhộn "${data.title}" giữa Alex và Maya (trình độ ${level || 'B1'}, tình huống: ${customTopic || data.topic}).
 4 câu thoại gần nhất của Phần 1:
 ${lastFewLines}
 
-Hãy viết tiếp Phần 2 gồm đúng ${remainingCount} lượt thoại (bắt đầu bằng ${nextSpeaker}, xen kẽ Alex và Maya), đào sâu thêm ví dụ thực tế, lời khuyên hữu ích và kết thúc tập Podcast tự nhiên.
-Tiếp tục lồng ghép tự nhiên các từ vựng: ${termList}.
+Hãy viết tiếp Phần 2 gồm đúng ${remainingCount} lượt thoại (bắt đầu bằng ${nextSpeaker}, xen kẽ Alex và Maya), đẩy cao trào câu chuyện hoặc tạo cú twist hài hước nhẹ nhàng, rồi chốt lại bài học/câu nói đùa duyên dáng để kết thúc tập Podcast thật tự nhiên.
+BẮT BUỘC lồng ghép tự nhiên nhóm từ vựng còn lại này: ${formatTermList(part2Vocab)}.
+Có thể nhắc lại nhẹ 1–2 từ ở Phần 1 để câu chuyện liền mạch (toàn bộ bộ từ: ${allTermList}).
 Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC viết tiếng Việt có đầy đủ dấu thanh chuẩn UTF-8.`;
 
         try {
@@ -626,14 +708,21 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       };
     });
 
+    const resolvedScene: 'office' | 'coffee' | 'airport' =
+      hasCustomTopic && sceneKey && ['office', 'coffee', 'airport'].includes(sceneKey)
+        ? sceneKey
+        : ['office', 'coffee', 'airport'].includes(data.sceneKey)
+          ? data.sceneKey
+          : sceneKey || 'coffee';
+
     return {
       title: data.title,
-      topic: topic || data.topic || 'Everyday English',
+      topic: hasCustomTopic ? customTopic : data.topic || 'Câu chuyện vui Podcast AI',
       level: data.level || level || 'B1',
-      sceneKey: sceneKey || data.sceneKey || 'office',
+      sceneKey: resolvedScene,
       summaryVi: data.summaryVi,
       grammarNotes: (data.grammarNotes || []).slice(0, 6),
-      targetTerms: vocabTerms.slice(0, 14).map((v) => v.term),
+      targetTerms: normalizedVocab.map((v) => v.term.trim()),
       dialogueLines: normalizedLines,
       durationPreset: presetCfg.preset,
     };
@@ -652,6 +741,7 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
     mimeType: string;
     durationSec: number;
     sizeBytes: number;
+    lineRanges: LineSampleRange[];
   }> {
     const safeLines = lines.slice(0, 24).filter((l) => l.textEn?.trim());
     if (safeLines.length === 0) {
@@ -743,7 +833,30 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       totalSteps: segments.length,
     });
 
-    const { wav, durationSec } = concatenateWavBuffers(wavBuffers, 300);
+    const gapMs = 300;
+    const lineRanges: LineSampleRange[] = [];
+    let runningSampleOffset = 0;
+
+    for (let sIdx = 0; sIdx < wavBuffers.length; sIdx++) {
+      const parsedSeg = parseWavBuffer(wavBuffers[sIdx]);
+      const bytesPerFrame = (parsedSeg.numChannels * parsedSeg.bitsPerSample) / 8;
+      const segSamples = Math.floor(parsedSeg.pcmData.byteLength / bytesPerFrame);
+      const localRanges = computeBatchLineSampleRanges(
+        parsedSeg.pcmData,
+        segments[sIdx].map((l) => l.textEn),
+        parsedSeg.sampleRate,
+      );
+      for (const r of localRanges) {
+        lineRanges.push({
+          startSample: runningSampleOffset + r.startSample,
+          endSample: runningSampleOffset + r.endSample,
+        });
+      }
+      const gapFrames = Math.max(0, Math.round((parsedSeg.sampleRate * gapMs) / 1000));
+      runningSampleOffset += segSamples + (sIdx < wavBuffers.length - 1 ? gapFrames : 0);
+    }
+
+    const { wav, durationSec } = concatenateWavBuffers(wavBuffers, gapMs);
     const wavNodeBuffer = Buffer.from(wav.buffer, wav.byteOffset, wav.byteLength);
     const audioId = `pod-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
@@ -761,6 +874,7 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       mimeType: 'audio/wav',
       durationSec,
       sizeBytes: wavNodeBuffer.byteLength,
+      lineRanges,
     };
   }
 
@@ -930,14 +1044,15 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
     }
   });
 
-  // 3. Single-Speaker Native TTS for Vocabulary / Individual Shadowing Line
+  // 3. Single-Speaker Native TTS for Vocabulary / Individual Shadowing Line (Unary WAV fallback)
   app.post('/api/ai/tts-word', async (req, res) => {
     if (!assertApiKeyConfigured(res)) return;
     try {
-      const { text, voice, style } = req.body as {
+      const { text, voice, style, accent } = req.body as {
         text?: string;
         voice?: string;
         style?: string;
+        accent?: string;
       };
 
       if (!text || typeof text !== 'string' || text.trim().length === 0) {
@@ -948,6 +1063,11 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       const safeText = text.trim().slice(0, 450);
       const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
       const chosenVoice = voice && allowedVoices.includes(voice) ? voice : 'Kore';
+      const chosenAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
+      const defaultStyle =
+        chosenAccent === 'en-GB'
+          ? 'Clear, natural British English teacher articulation'
+          : 'Clear, natural American English teacher articulation';
 
       const interaction = await audioAi.interactions.create({
         model: 'gemini-3.8-flash-lite-tts',
@@ -958,7 +1078,7 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
             annotations: [
               {
                 type: 'speech_metadata',
-                style: style || 'Clear, natural native English teacher articulation',
+                style: style || defaultStyle,
               },
             ],
           },
@@ -967,7 +1087,7 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
         generation_config: {
           speech_config: [
             {
-              language: 'en-US',
+              language: chosenAccent,
               voice: chosenVoice,
             },
           ],
@@ -989,6 +1109,577 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       const formatted = formatApiError(err);
       res.status(formatted.status).json({ error: formatted.message });
     }
+  });
+
+  // 3b. Ultra-Low-Latency Streaming Raw PCM (24kHz, mono, 16-bit LE) + L3 Server Warm Cache
+  // Eliminates full-sentence wait & Base64 JSON overhead so Shadowing lines begin playback in ~250-500ms.
+  app.post('/api/ai/tts-stream', async (req, res) => {
+    if (!assertApiKeyConfigured(res)) return;
+
+    const { text, voice, style, accent } = (req.body || {}) as {
+      text?: string;
+      voice?: string;
+      style?: string;
+      accent?: string;
+    };
+
+    if (!text || typeof text !== 'string' || text.trim().length === 0) {
+      res.status(400).json({ error: 'Thiếu nội dung cần phát âm.' });
+      return;
+    }
+
+    const safeText = text.trim().slice(0, 450);
+    const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+    const chosenVoice = voice && allowedVoices.includes(voice) ? voice : 'Kore';
+    const chosenAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
+    const cacheKey = buildServerTtsCacheKey(chosenAccent, chosenVoice, safeText);
+
+    // L3 Server Warm Cache Hit -> flush raw PCM immediately (~30ms, 0 Gemini cost)
+    const warmPcm = getWarmTtsPcm(cacheKey);
+    if (warmPcm) {
+      res.status(200);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('X-Audio-Format', 'pcm-s16le');
+      res.setHeader('X-Audio-Sample-Rate', '24000');
+      res.setHeader('X-Audio-Channels', '1');
+      res.setHeader('X-Audio-Cache', 'HIT');
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Length', String(warmPcm.byteLength));
+      res.end(warmPcm);
+      return;
+    }
+
+    let clientClosed = false;
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        clientClosed = true;
+        abortController.abort();
+      }
+    });
+
+    const defaultStyle =
+      chosenAccent === 'en-GB'
+        ? 'Clear, natural British English teacher articulation'
+        : 'Clear, natural American English teacher articulation';
+
+    try {
+      const stream = await audioAi.interactions.create(
+        {
+          model: 'gemini-3.8-flash-lite-tts',
+          input: [
+            {
+              type: 'text',
+              text: safeText,
+              annotations: [
+                {
+                  type: 'speech_metadata',
+                  style: style || defaultStyle,
+                },
+              ],
+            },
+          ],
+          response_format: { type: 'audio' },
+          generation_config: {
+            speech_config: [
+              {
+                language: chosenAccent,
+                voice: chosenVoice,
+              },
+            ],
+          },
+          stream: true,
+          store: false,
+        } as Parameters<typeof audioAi.interactions.create>[0],
+        { signal: abortController.signal } as Record<string, unknown>,
+      );
+
+      let headersFlushed = false;
+      const collectedChunks: Buffer[] = [];
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      for await (const event of stream as AsyncIterable<any>) {
+        if (clientClosed) break;
+        if (
+          event?.event_type === 'step.delta' &&
+          event?.delta?.type === 'audio' &&
+          typeof event?.delta?.data === 'string' &&
+          event.delta.data.length > 0
+        ) {
+          const pcmChunk = Buffer.from(event.delta.data, 'base64');
+          if (pcmChunk.byteLength === 0) continue;
+
+          if (!headersFlushed) {
+            res.status(200);
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('X-Audio-Format', 'pcm-s16le');
+            res.setHeader('X-Audio-Sample-Rate', '24000');
+            res.setHeader('X-Audio-Channels', '1');
+            res.setHeader('X-Audio-Cache', 'MISS');
+            res.setHeader('Cache-Control', 'no-store');
+            res.setHeader('X-Accel-Buffering', 'no');
+            res.flushHeaders();
+            headersFlushed = true;
+          }
+
+          collectedChunks.push(pcmChunk);
+          res.write(pcmChunk);
+        }
+      }
+
+      if (clientClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+
+      if (collectedChunks.length === 0) {
+        if (!headersFlushed) {
+          res.status(502).json({ error: 'Không nhận được dữ liệu luồng âm thanh.' });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
+
+      const fullPcm = Buffer.concat(collectedChunks);
+      setWarmTtsPcm(cacheKey, fullPcm);
+      if (!res.writableEnded) {
+        res.end();
+      }
+    } catch (err) {
+      if (clientClosed || abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (!res.headersSent) {
+        const formatted = formatApiError(err);
+        if (formatted.status === 429) {
+          res.status(429).json({ error: formatted.message, retryAfterSec: 20 });
+          return;
+        }
+        res.status(formatted.status).json({ error: formatted.message });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  // 3c. Batch Multi-Line Shadowing TTS (up to 5 lines in 1 single Gemini call + DSP split)
+  // Cuts RPM usage by 5x so learners never hit Free Tier 429 after 5-6 shadowing lines!
+  app.post('/api/ai/tts-batch', async (req, res) => {
+    if (!assertApiKeyConfigured(res)) return;
+
+    const { lines, accent } = (req.body || {}) as {
+      lines?: Array<{ text?: string; speaker?: string; voice?: string }>;
+      accent?: string;
+    };
+
+    if (!Array.isArray(lines) || lines.length === 0) {
+      res.status(400).json({ error: 'Thiếu danh sách câu thoại cần tạo âm thanh.' });
+      return;
+    }
+
+    const chosenAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
+    const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+    const normalized = lines.slice(0, 5).map((item, idx) => {
+      const safeText = String(item?.text || '').trim().slice(0, 320);
+      const speaker: 'Alex' | 'Maya' = item?.speaker === 'Alex' ? 'Alex' : 'Maya';
+      const defaultVoice = speaker === 'Alex' ? 'Puck' : 'Kore';
+      const voice =
+        item?.voice && allowedVoices.includes(item.voice) ? item.voice : defaultVoice;
+      return {
+        index: idx,
+        text: safeText,
+        speaker,
+        voice,
+        cacheKey: buildServerTtsCacheKey(chosenAccent, voice, safeText),
+      };
+    }).filter((item) => item.text.length > 0);
+
+    if (normalized.length === 0) {
+      res.status(400).json({ error: 'Danh sách câu thoại rỗng.' });
+      return;
+    }
+
+    const clipsMap = new Map<number, { audioBase64: string; mimeType: string }>();
+    const missingItems: typeof normalized = [];
+
+    // 1. Pull any already-warm lines directly from L3 Server Warm Cache (0 Gemini cost)
+    for (const item of normalized) {
+      const cachedPcm = getWarmTtsPcm(item.cacheKey);
+      if (cachedPcm) {
+        const wav = buildWavFromPcm([new Uint8Array(cachedPcm)], 24000, 1, 16);
+        clipsMap.set(item.index, {
+          audioBase64: Buffer.from(wav.buffer, wav.byteOffset, wav.byteLength).toString('base64'),
+          mimeType: 'audio/wav',
+        });
+      } else {
+        missingItems.push(item);
+      }
+    }
+
+    // 2. Synthesize ALL missing lines in ONE SINGLE Gemini API request and split cleanly via DSP
+    if (missingItems.length > 0) {
+      const accentLabel = chosenAccent === 'en-GB' ? 'British English' : 'American English';
+      const uniqueSpeakers = new Set(missingItems.map((m) => m.speaker));
+      const useDualSpeaker = uniqueSpeakers.size > 1;
+
+      try {
+        let outputAudioBase64: string | undefined;
+
+        if (useDualSpeaker) {
+          const inputBlocks = missingItems.map((m) => ({
+            type: 'text' as const,
+            text: `${m.speaker}: ${m.text}`,
+            annotations: [
+              {
+                type: 'speech_metadata' as const,
+                speaker: m.speaker,
+                style:
+                  m.speaker === 'Alex'
+                    ? `Clear, warm ${accentLabel} speaker at steady conversational pace; leave a clean half-second pause at the end of this turn`
+                    : `Clear, expressive ${accentLabel} speaker at steady conversational pace; leave a clean half-second pause at the end of this turn`,
+              },
+            ],
+          }));
+
+          const interaction = await runWithTimeout(
+            (signal) =>
+              audioAi.interactions.create(
+                {
+                  model: 'gemini-3.8-flash-tts',
+                  input: inputBlocks,
+                  response_format: { type: 'audio' },
+                  generation_config: {
+                    speech_config: {
+                      speakers: [
+                        { speaker: 'Alex', voice: 'Puck' },
+                        { speaker: 'Maya', voice: 'Kore' },
+                      ],
+                    },
+                  },
+                  store: false,
+                } as Parameters<typeof audioAi.interactions.create>[0],
+                { signal } as Record<string, unknown>,
+              ),
+            35000,
+            'tts-batch-dual',
+          );
+          outputAudioBase64 = (interaction as { output_audio?: { data?: string } })?.output_audio?.data;
+        } else {
+          const singleVoice = missingItems[0].voice;
+          const inputBlocks = missingItems.map((m) => ({
+            type: 'text' as const,
+            text: m.text,
+            annotations: [
+              {
+                type: 'speech_metadata' as const,
+                style: `Clear, natural ${accentLabel} teacher articulation; pause clearly for half a second after this sentence`,
+              },
+            ],
+          }));
+
+          const interaction = await runWithTimeout(
+            (signal) =>
+              audioAi.interactions.create(
+                {
+                  model: 'gemini-3.8-flash-lite-tts',
+                  input: inputBlocks,
+                  response_format: { type: 'audio' },
+                  generation_config: {
+                    speech_config: [
+                      {
+                        language: chosenAccent,
+                        voice: singleVoice,
+                      },
+                    ],
+                  },
+                  store: false,
+                } as Parameters<typeof audioAi.interactions.create>[0],
+                { signal } as Record<string, unknown>,
+              ),
+            30000,
+            'tts-batch-single',
+          );
+          outputAudioBase64 = (interaction as { output_audio?: { data?: string } })?.output_audio?.data;
+        }
+
+        if (!outputAudioBase64) {
+          res.status(502).json({ error: 'Không tổng hợp được lô giọng đọc AI.' });
+          return;
+        }
+
+        const rawWavBytes = new Uint8Array(Buffer.from(outputAudioBase64, 'base64'));
+        const parsed = parseWavBuffer(rawWavBytes);
+        const splitPcms = splitBatchPcmIntoLines(
+          parsed.pcmData,
+          missingItems.map((m) => m.text),
+          parsed.sampleRate,
+        );
+
+        for (let i = 0; i < missingItems.length; i++) {
+          const item = missingItems[i];
+          const segPcm = splitPcms[i] || parsed.pcmData;
+          setWarmTtsPcm(item.cacheKey, Buffer.from(segPcm.buffer, segPcm.byteOffset, segPcm.byteLength));
+          const segWav = buildWavFromPcm(
+            [segPcm],
+            parsed.sampleRate,
+            parsed.numChannels,
+            parsed.bitsPerSample,
+          );
+          clipsMap.set(item.index, {
+            audioBase64: Buffer.from(segWav.buffer, segWav.byteOffset, segWav.byteLength).toString('base64'),
+            mimeType: 'audio/wav',
+          });
+        }
+      } catch (err) {
+        const formatted = formatApiError(err);
+        if (formatted.status === 429) {
+          res.status(429).json({ error: formatted.message, retryAfterSec: 20 });
+          return;
+        }
+        res.status(formatted.status).json({ error: formatted.message });
+        return;
+      }
+    }
+
+    const orderedClips = normalized
+      .map((item) => {
+        const clip = clipsMap.get(item.index);
+        return clip
+          ? { index: item.index, audioBase64: clip.audioBase64, mimeType: clip.mimeType }
+          : null;
+      })
+      .filter((c): c is { index: number; audioBase64: string; mimeType: string } => c !== null);
+
+    res.json({
+      clips: orderedClips,
+      cacheHits: normalized.length - missingItems.length,
+      synthesizedCount: missingItems.length,
+    });
+  });
+
+  // 3d. AI-Free Instant Dictionary Lookup (Free Dictionary API + MyMemory/Wiktionary EN->VI + Server LRU)
+  // Zero Gemini API calls, zero 429 rate-limit impact, <300ms lookup with IPA, POS, Vietnamese meaning & real MP3 audio.
+  interface FreeDictEntry {
+    term: string;
+    ipa: string;
+    partOfSpeech: string;
+    meaningVi: string;
+    definitionEn: string;
+    exampleEn: string;
+    exampleVi: string;
+    collocations: string[];
+    pronunciationTip: string;
+    audioUrl?: string;
+    source: 'dictionary';
+    cachedAtMs: number;
+  }
+  const freeDictCache = new Map<string, FreeDictEntry>();
+  const MAX_FREE_DICT_CACHE = 500;
+
+  async function fetchJsonWithTimeout<T>(url: string, timeoutMs: number): Promise<T | null> {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const resp = await fetch(url, {
+        signal: ac.signal,
+        headers: { 'User-Agent': 'BoardLingo-Dictionary/1.0' },
+      });
+      if (!resp.ok) return null;
+      return (await resp.json()) as T;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function translateEnToViFree(text: string): Promise<string> {
+    const trimmed = text.trim().slice(0, 220);
+    if (!trimmed) return '';
+    // Primary: MyMemory free public translation memory (no API key)
+    const mm = await fetchJsonWithTimeout<{
+      responseStatus?: number;
+      responseData?: { translatedText?: string };
+    }>(
+      `https://api.mymemory.translated.net/get?q=${encodeURIComponent(trimmed)}&langpair=en|vi`,
+      3200,
+    );
+    const candidate = mm?.responseData?.translatedText?.trim() || '';
+    if (
+      candidate &&
+      !candidate.toUpperCase().includes('MYMEMORY WARNING') &&
+      candidate.toLowerCase() !== trimmed.toLowerCase()
+    ) {
+      return candidate;
+    }
+    return '';
+  }
+
+  async function lookupVietnameseWiktionaryFallback(word: string): Promise<string> {
+    const data = await fetchJsonWithTimeout<{
+      query?: { pages?: Record<string, { extract?: string }> };
+    }>(
+      `https://vi.wiktionary.org/w/api.php?action=query&prop=extracts&explaintext=1&exchars=360&format=json&titles=${encodeURIComponent(word)}`,
+      3000,
+    );
+    const pages = data?.query?.pages;
+    if (!pages) return '';
+    const firstPage = Object.values(pages)[0];
+    const extract = firstPage?.extract || '';
+    if (!extract) return '';
+    // Pick the first clean Vietnamese gloss line (skipping section headers like === Tiếng Anh ===)
+    const lines = extract
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length > 2 && !l.startsWith('=') && !l.startsWith('IPA'));
+    return (lines[0] || '').slice(0, 140);
+  }
+
+  app.get('/api/dictionary/lookup', async (req, res) => {
+    const rawWord = String(req.query.word || '').trim();
+    const accent = req.query.accent === 'en-GB' ? 'en-GB' : 'en-US';
+    const candidates = getLemmaCandidates(rawWord);
+
+    if (candidates.length === 0) {
+      res.status(400).json({ error: 'Thiếu từ cần tra cứu.' });
+      return;
+    }
+
+    const cacheKey = `${accent}::${candidates[0]}`;
+    const existing = freeDictCache.get(cacheKey);
+    if (existing && Date.now() - existing.cachedAtMs < 24 * 60 * 60 * 1000) {
+      // Refresh LRU
+      freeDictCache.delete(cacheKey);
+      freeDictCache.set(cacheKey, existing);
+      res.json(existing);
+      return;
+    }
+
+    interface DictApiPhonetic {
+      text?: string;
+      audio?: string;
+    }
+    interface DictApiEntry {
+      word?: string;
+      phonetic?: string;
+      phonetics?: DictApiPhonetic[];
+      meanings?: Array<{
+        partOfSpeech?: string;
+        definitions?: Array<{ definition?: string; example?: string; synonyms?: string[] }>;
+        synonyms?: string[];
+      }>;
+    }
+
+    let matchedEntry: DictApiEntry | null = null;
+    let matchedTerm = candidates[0];
+    let allPhonetics: DictApiPhonetic[] = [];
+    let fallbackPhoneticText = '';
+
+    const collectPhonetics = (entries: DictApiEntry[]) => {
+      for (const entry of entries) {
+        if (Array.isArray(entry.phonetics)) {
+          allPhonetics.push(...entry.phonetics);
+        }
+        if (!fallbackPhoneticText && entry.phonetic) {
+          fallbackPhoneticText = entry.phonetic;
+        }
+      }
+    };
+
+    for (let i = 0; i < candidates.length; i++) {
+      const candidate = candidates[i];
+      const entries = await fetchJsonWithTimeout<DictApiEntry[]>(
+        `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(candidate)}`,
+        3500,
+      );
+      if (Array.isArray(entries) && entries.length > 0) {
+        if (!matchedEntry) {
+          matchedEntry = entries[0];
+          matchedTerm = matchedEntry.word || candidate;
+        }
+        collectPhonetics(entries);
+        const hasIpa = Boolean(fallbackPhoneticText || allPhonetics.some((p) => p.text));
+        const hasAudio = allPhonetics.some((p) => p.audio && p.audio.length > 0);
+        // If inflected word matched without IPA or human MP3, try 1 base lemma candidate to enrich phonetics
+        if (hasIpa && hasAudio) {
+          break;
+        }
+        if (i >= 1) {
+          break;
+        }
+      }
+    }
+
+    // Extract IPA + real human pronunciation MP3 matching user's preferred US / UK accent
+    const accentSuffix = accent === 'en-GB' ? '-uk' : '-us';
+    const preferredPhonetic =
+      allPhonetics.find((p) => p.audio?.toLowerCase().includes(accentSuffix) && p.text) ||
+      allPhonetics.find((p) => p.text) ||
+      null;
+    const preferredAudio =
+      allPhonetics.find((p) => p.audio?.toLowerCase().includes(accentSuffix))?.audio ||
+      allPhonetics.find((p) => p.audio && p.audio.length > 0)?.audio ||
+      undefined;
+
+    const ipa = preferredPhonetic?.text || fallbackPhoneticText || '/.../';
+    const primaryMeaning = matchedEntry?.meanings?.[0];
+    const partOfSpeech = primaryMeaning?.partOfSpeech || 'word';
+    const firstDefObj = primaryMeaning?.definitions?.[0];
+    const definitionEn = firstDefObj?.definition || '';
+    const exampleEn =
+      primaryMeaning?.definitions?.find((d) => d.example)?.example ||
+      matchedEntry?.meanings?.flatMap((m) => m.definitions || []).find((d) => d.example)?.example ||
+      '';
+
+    const rawSynonyms = [
+      ...(primaryMeaning?.synonyms || []),
+      ...(firstDefObj?.synonyms || []),
+    ].filter((s) => typeof s === 'string' && s.trim().length > 0);
+    const collocations = Array.from(new Set(rawSynonyms)).slice(0, 4);
+
+    // Concurrently fetch Vietnamese meaning (and example translation if present) with zero AI cost
+    const [termViRaw, defViRaw, exampleViRaw] = await Promise.all([
+      translateEnToViFree(matchedTerm),
+      definitionEn ? translateEnToViFree(definitionEn) : Promise.resolve(''),
+      exampleEn ? translateEnToViFree(exampleEn) : Promise.resolve(''),
+    ]);
+
+    let meaningVi = termViRaw;
+    if (defViRaw && defViRaw.toLowerCase() !== termViRaw.toLowerCase()) {
+      meaningVi = termViRaw ? `${termViRaw} — ${defViRaw}` : defViRaw;
+    }
+    if (!meaningVi) {
+      meaningVi = await lookupVietnameseWiktionaryFallback(matchedTerm);
+    }
+    if (!meaningVi) {
+      meaningVi = definitionEn || `Từ tiếng Anh "${matchedTerm}" (bấm Giải thích AI để xem nghĩa chi tiết theo ngữ cảnh).`;
+    }
+
+    const result: FreeDictEntry = {
+      term: matchedTerm,
+      ipa,
+      partOfSpeech,
+      meaningVi,
+      definitionEn,
+      exampleEn,
+      exampleVi: exampleViRaw || '',
+      collocations,
+      pronunciationTip: generateVietnamesePronunciationTip(matchedTerm, ipa),
+      audioUrl: preferredAudio,
+      source: 'dictionary',
+      cachedAtMs: Date.now(),
+    };
+
+    freeDictCache.set(cacheKey, result);
+    while (freeDictCache.size > MAX_FREE_DICT_CACHE) {
+      const oldestKey = freeDictCache.keys().next().value;
+      if (!oldestKey) break;
+      freeDictCache.delete(oldestKey);
+    }
+
+    res.json(result);
   });
 
   // 4. Dual-Speaker Natural Dialogue TTS for Listening & Shadowing Studio

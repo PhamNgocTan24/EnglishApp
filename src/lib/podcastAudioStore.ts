@@ -1,4 +1,5 @@
 import type { PodcastDurationPreset } from '../utils/wavConcat';
+import type { LineSampleRange } from '../utils/audioBatchSplit';
 
 const DB_NAME = 'boardlingo_podcast_media_v1';
 const STORE_NAME = 'podcast_audios';
@@ -11,6 +12,7 @@ export interface StoredPodcastAudio {
   durationSec: number;
   sizeBytes: number;
   durationPreset?: PodcastDurationPreset;
+  lineRanges?: LineSampleRange[];
   createdAtMs: number;
 }
 

@@ -5,6 +5,8 @@ export interface PodcastPresetConfig {
   labelVi: string;
   approxMinutesLabel: string;
   targetLines: number;
+  targetVocabCount: number;
+  vocabCountLabelVi: string;
   wordsPerLineRange: [number, number];
   defaultLineDurationSec: number;
 }
@@ -15,6 +17,8 @@ export const PODCAST_PRESETS: Record<PodcastDurationPreset, PodcastPresetConfig>
     labelVi: 'Ngắn (~1 phút)',
     approxMinutesLabel: '~1 phút',
     targetLines: 8,
+    targetVocabCount: 6,
+    vocabCountLabelVi: '5–6 từ',
     wordsPerLineRange: [12, 20],
     defaultLineDurationSec: 7,
   },
@@ -23,6 +27,8 @@ export const PODCAST_PRESETS: Record<PodcastDurationPreset, PodcastPresetConfig>
     labelVi: 'Trung bình (~3 phút)',
     approxMinutesLabel: '~3 phút',
     targetLines: 16,
+    targetVocabCount: 10,
+    vocabCountLabelVi: '10 từ',
     wordsPerLineRange: [22, 32],
     defaultLineDurationSec: 11,
   },
@@ -31,6 +37,8 @@ export const PODCAST_PRESETS: Record<PodcastDurationPreset, PodcastPresetConfig>
     labelVi: 'Dài (~5 phút)',
     approxMinutesLabel: '~5 phút',
     targetLines: 24,
+    targetVocabCount: 15,
+    vocabCountLabelVi: '15 từ',
     wordsPerLineRange: [26, 38],
     defaultLineDurationSec: 13,
   },

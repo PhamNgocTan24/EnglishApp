@@ -7,6 +7,7 @@ import {
   MessageSquare,
   RotateCcw,
   Send,
+  Sparkles,
   Volume2,
   XCircle,
 } from 'lucide-react';
@@ -21,6 +22,7 @@ import { buildExercisesFromVault } from '../utils/exerciseEngine';
 import { ROLEPLAY_SCENARIOS } from '../data/seedData';
 import { sendRoleplayTurn } from '../lib/aiApi';
 import { playEnglishSpeech } from '../lib/audioPlayer';
+import { AccentToggle } from './AccentToggle';
 
 interface PracticeHubViewProps {
   vocab: VocabItem[];
@@ -55,6 +57,7 @@ export const PracticeHubView: React.FC<PracticeHubViewProps> = ({
   const [checkedStatus, setCheckedStatus] = useState<'idle' | 'correct' | 'wrong'>('idle');
   const [score, setScore] = useState(0);
   const [completedCount, setCompletedCount] = useState(0);
+  const [aiAudioLoading, setAiAudioLoading] = useState(false);
 
   const questions = useMemo(
     () => buildExercisesFromVault(vocab, exerciseMode, 8),
@@ -210,34 +213,37 @@ export const PracticeHubView: React.FC<PracticeHubViewProps> = ({
           </h1>
         </div>
 
-        {/* Sub-tab Segmented Control */}
-        <div
-          role="tablist"
-          aria-label="Khu vực luyện tập"
-          className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start"
-        >
-          {(
-            [
-              { id: 'exercises', label: 'Bài tập 4 dạng' },
-              { id: 'dialogues', label: 'Hội thoại từ bảng' },
-              { id: 'roleplay', label: 'Phản xạ Roleplay' },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={subTab === tab.id}
-              onClick={() => setSubTab(tab.id)}
-              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                subTab === tab.id
-                  ? 'bg-white text-slate-950 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-950'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
+        {/* Sub-tab Segmented Control + US/UK Accent Switcher */}
+        <div className="flex flex-wrap items-center gap-2.5 self-start">
+          <AccentToggle />
+          <div
+            role="tablist"
+            aria-label="Khu vực luyện tập"
+            className="inline-flex items-center gap-1 p-1 bg-slate-100 rounded-lg"
+          >
+            {(
+              [
+                { id: 'exercises', label: 'Bài tập 4 dạng' },
+                { id: 'dialogues', label: 'Hội thoại từ bảng' },
+                { id: 'roleplay', label: 'Phản xạ Roleplay' },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={subTab === tab.id}
+                onClick={() => setSubTab(tab.id)}
+                className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                  subTab === tab.id
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-950'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -333,14 +339,38 @@ export const PracticeHubView: React.FC<PracticeHubViewProps> = ({
                   </p>
                 )}
                 {currentQ.kind === 'listening' && (
-                  <div className="py-3">
+                  <div className="py-3 flex flex-wrap items-center gap-3">
                     <button
                       type="button"
-                      onClick={() => playEnglishSpeech(currentQ.term)}
-                      className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors"
+                      onClick={() => playEnglishSpeech(currentQ.term, { mode: 'fast' })}
+                      className="inline-flex items-center gap-2 px-5 py-3 text-sm font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
                     >
                       <Volume2 className="w-4 h-4" />
                       Nhấn để nghe từ cần nhận diện
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiAudioLoading}
+                      onClick={async () => {
+                        setAiAudioLoading(true);
+                        try {
+                          await playEnglishSpeech(currentQ.term, {
+                            mode: 'ai',
+                            voice: 'Kore',
+                            onFirstAudio: () => setAiAudioLoading(false),
+                          });
+                        } finally {
+                          setAiAudioLoading(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-600 hover:text-sky-700 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap disabled:opacity-60"
+                    >
+                      {aiAudioLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      Nghe AI
                     </button>
                   </div>
                 )}

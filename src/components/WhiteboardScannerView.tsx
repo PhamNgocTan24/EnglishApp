@@ -6,30 +6,45 @@ import {
   FileText,
   Headphones,
   Loader2,
+  Plus,
   Sparkles,
   Upload,
   Volume2,
+  X,
   Zap,
 } from 'lucide-react';
 import type { ScannedWhiteboardDraft } from '../types/learning';
 import { SAMPLE_WHITEBOARD_IMAGE } from '../data/seedData';
 import { playEnglishSpeech } from '../lib/audioPlayer';
 import { parseManualVocabInput } from '../utils/vocabImport';
+import { AccentToggle } from './AccentToggle';
+
+export const MAX_QUEUED_SCAN_IMAGES = 8;
 
 export type ScannerInputMode = 'photo' | 'manual';
+
+export interface QueuedScanImage {
+  id: string;
+  name: string;
+  previewUrl: string;
+  imageBase64: string | null;
+  mimeType: string;
+  status: 'ready' | 'scanning' | 'done' | 'error';
+  extractedCount?: number;
+  error?: string;
+}
 
 export interface BatchProgressState {
   completedItems: number;
   totalItems: number;
   currentBatch: number;
   totalBatches: number;
+  unitLabel?: string;
 }
 
 export interface ScannerWorkspaceState {
   inputMode: ScannerInputMode;
-  previewUrl: string | null;
-  imageBase64: string | null;
-  mimeType: string;
+  images: QueuedScanImage[];
   noteContext: string;
   manualText: string;
   draft: ScannedWhiteboardDraft | null;
@@ -46,9 +61,7 @@ export interface ScannerWorkspaceState {
 
 export const INITIAL_SCANNER_STATE: ScannerWorkspaceState = {
   inputMode: 'photo',
-  previewUrl: null,
-  imageBase64: null,
-  mimeType: 'image/jpeg',
+  images: [],
   noteContext: '',
   manualText: '',
   draft: null,
@@ -151,8 +164,7 @@ interface WhiteboardScannerViewProps {
   state: ScannerWorkspaceState;
   onUpdateState: (updater: (prev: ScannerWorkspaceState) => ScannerWorkspaceState) => void;
   onRunPhotoScan: (override?: {
-    imageBase64: string;
-    mimeType: string;
+    images?: QueuedScanImage[];
     noteContext?: string;
     allowSampleFallback?: boolean;
   }) => void;
@@ -173,6 +185,7 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [speakingTerm, setSpeakingTerm] = useState<string | null>(null);
+  const [aiSpeakingTerm, setAiSpeakingTerm] = useState<string | null>(null);
 
   const parsedManualEntries = useMemo(
     () => parseManualVocabInput(state.manualText),
@@ -203,44 +216,107 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
     });
   }
 
-  function handleFileSelected(file: File) {
-    if (!file.type.startsWith('image/')) {
+  function readFileAsDataUrl(file: File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Không thể đọc tệp ảnh.'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function handleFilesSelected(fileList: FileList | File[]) {
+    const incoming = Array.from(fileList);
+    const validImages = incoming.filter((f) => f.type.startsWith('image/'));
+    if (validImages.length === 0) {
       onUpdateState((prev) => ({
         ...prev,
-        scanError: 'Vui lòng chọn tệp hình ảnh (JPG, PNG, WEBP).',
+        scanError: 'Vui lòng chọn các tệp hình ảnh (JPG, PNG, WEBP).',
       }));
       return;
     }
-    onUpdateState((prev) => ({
-      ...prev,
-      scanError: null,
-      saveNotice: null,
-      savedLessonId: null,
-      draft: null,
-    }));
-    const reader = new FileReader();
-    reader.onload = async () => {
-      const result = String(reader.result || '');
-      onUpdateState((prev) => ({ ...prev, previewUrl: result }));
-      const compressed = await compressDataUrl(result);
+
+    const availableSlots = Math.max(0, MAX_QUEUED_SCAN_IMAGES - state.images.length);
+    if (availableSlots === 0) {
       onUpdateState((prev) => ({
         ...prev,
-        mimeType: compressed.mime,
-        imageBase64: compressed.b64,
+        scanError: `Bạn đã thêm tối đa ${MAX_QUEUED_SCAN_IMAGES} ảnh mỗi lần quét. Hãy xóa bớt ảnh cũ nếu muốn thêm ảnh mới.`,
       }));
-    };
-    reader.readAsDataURL(file);
+      return;
+    }
+
+    const filesToAdd = validImages.slice(0, availableSlots);
+    const overflowCount = validImages.length - filesToAdd.length;
+
+    const newEntries: QueuedScanImage[] = [];
+    for (let i = 0; i < filesToAdd.length; i++) {
+      const file = filesToAdd[i];
+      const id = `img-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        const rawUrl = await readFileAsDataUrl(file);
+        const compressed = await compressDataUrl(rawUrl);
+        newEntries.push({
+          id,
+          name: file.name || `Ảnh ${state.images.length + i + 1}`,
+          previewUrl: rawUrl,
+          imageBase64: compressed.b64,
+          mimeType: compressed.mime,
+          status: 'ready',
+        });
+      } catch {
+        // Skip unreadable file cleanly
+      }
+    }
+
+    if (newEntries.length === 0) return;
+
+    onUpdateState((prev) => ({
+      ...prev,
+      images: [...prev.images, ...newEntries].slice(0, MAX_QUEUED_SCAN_IMAGES),
+      scanError:
+        overflowCount > 0
+          ? `Đã thêm ${newEntries.length} ảnh (bỏ qua ${overflowCount} ảnh vượt giới hạn ${MAX_QUEUED_SCAN_IMAGES} ảnh/lần).`
+          : null,
+      saveNotice: null,
+      savedLessonId: null,
+    }));
+  }
+
+  function handleRemoveImage(id: string) {
+    onUpdateState((prev) => ({
+      ...prev,
+      images: prev.images.filter((img) => img.id !== id),
+      scanError: null,
+    }));
+  }
+
+  function handleClearImages() {
+    onUpdateState((prev) => ({
+      ...prev,
+      images: [],
+      scanError: null,
+    }));
   }
 
   async function handleLoadSampleWhiteboard() {
     const sampleContext = 'Ảnh chụp bảng lớp học tiếng Anh giao tiếp công sở';
+    const sampleId = `sample-${Date.now()}`;
     onUpdateState((prev) => ({
       ...prev,
       inputMode: 'photo',
       scanError: null,
       saveNotice: null,
       savedLessonId: null,
-      previewUrl: SAMPLE_WHITEBOARD_IMAGE,
+      images: [
+        {
+          id: sampleId,
+          name: 'Ảnh bảng mẫu Unit 4',
+          previewUrl: SAMPLE_WHITEBOARD_IMAGE,
+          imageBase64: null,
+          mimeType: 'image/jpeg',
+          status: 'ready',
+        },
+      ],
       noteContext: sampleContext,
     }));
 
@@ -253,14 +329,20 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
         reader.readAsDataURL(blob);
       });
       const compressed = await compressDataUrl(rawBase64);
+      const readyImage: QueuedScanImage = {
+        id: sampleId,
+        name: 'Ảnh bảng mẫu Unit 4',
+        previewUrl: SAMPLE_WHITEBOARD_IMAGE,
+        imageBase64: compressed.b64,
+        mimeType: compressed.mime,
+        status: 'ready',
+      };
       onUpdateState((prev) => ({
         ...prev,
-        mimeType: compressed.mime,
-        imageBase64: compressed.b64,
+        images: [readyImage],
       }));
       onRunPhotoScan({
-        imageBase64: compressed.b64,
-        mimeType: compressed.mime,
+        images: [readyImage],
         noteContext: sampleContext,
         allowSampleFallback: true,
       });
@@ -295,18 +377,27 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
     });
   }
 
-  async function handleSpeak(term: string) {
-    setSpeakingTerm(term);
+  async function handleSpeak(term: string, mode: 'fast' | 'ai' = 'fast') {
+    if (mode === 'ai') {
+      setAiSpeakingTerm(term);
+    } else {
+      setSpeakingTerm(term);
+    }
     try {
-      await playEnglishSpeech(term);
+      await playEnglishSpeech(term, {
+        mode,
+        voice: 'Kore',
+        onFirstAudio: () => setAiSpeakingTerm((curr) => (curr === term ? null : curr)),
+      });
     } finally {
-      setSpeakingTerm(null);
+      setSpeakingTerm((curr) => (curr === term ? null : curr));
+      setAiSpeakingTerm((curr) => (curr === term ? null : curr));
     }
   }
 
   const {
     inputMode,
-    previewUrl,
+    images,
     noteContext,
     manualText,
     draft,
@@ -321,6 +412,7 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
     savedLessonId,
   } = state;
 
+  const progressUnit = batchProgress?.unitLabel || 'từ';
   const progressPercent = batchProgress
     ? Math.max(
         8,
@@ -399,53 +491,130 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
               onDragOver={(e) => e.preventDefault()}
               onDrop={(e) => {
                 e.preventDefault();
-                const file = e.dataTransfer.files?.[0];
-                if (file) handleFileSelected(file);
+                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                  void handleFilesSelected(e.dataTransfer.files);
+                }
               }}
-              className="border-2 border-dashed border-slate-300 hover:border-sky-500 rounded-xl p-6 text-center transition-colors bg-slate-50/70"
+              className="border-2 border-dashed border-slate-300 hover:border-sky-500 rounded-xl p-5 text-center transition-colors bg-slate-50/70"
             >
               <input
                 ref={fileInputRef}
                 type="file"
                 accept="image/*"
+                multiple
                 className="hidden"
                 onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) handleFileSelected(file);
+                  if (e.target.files && e.target.files.length > 0) {
+                    void handleFilesSelected(e.target.files);
+                  }
+                  e.target.value = '';
                 }}
               />
 
-              {previewUrl ? (
-                <div className="space-y-4">
-                  <img
-                    src={previewUrl}
-                    alt="Xem trước ảnh bảng học đã tải lên"
-                    referrerPolicy="no-referrer"
-                    className="w-full h-56 object-cover rounded-lg border border-slate-200"
-                  />
-                  <div className="flex flex-wrap items-center justify-center gap-2">
+              {images.length > 0 ? (
+                <div className="space-y-4 text-left">
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-800 tabular-nums">
+                      Đã chọn {images.length}/{MAX_QUEUED_SCAN_IMAGES} ảnh
+                    </span>
+                    {!scanBusy && (
+                      <button
+                        type="button"
+                        onClick={handleClearImages}
+                        className="text-slate-500 hover:text-rose-700 font-medium"
+                      >
+                        Xóa tất cả
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                    {images.map((img, idx) => (
+                      <div
+                        key={img.id}
+                        className="relative group aspect-4/3 rounded-lg overflow-hidden border border-slate-200 bg-slate-100"
+                      >
+                        <img
+                          src={img.previewUrl}
+                          alt={`Ảnh bảng học ${idx + 1}: ${img.name}`}
+                          referrerPolicy="no-referrer"
+                          className="w-full h-full object-cover"
+                        />
+
+                        {/* Index label */}
+                        <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 text-[10px] font-mono font-semibold bg-slate-950/75 text-white rounded tabular-nums">
+                          {idx + 1}
+                        </span>
+
+                        {/* Remove button when idle */}
+                        {!scanBusy && (
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveImage(img.id)}
+                            aria-label={`Xóa ảnh ${idx + 1}`}
+                            className="absolute top-1.5 right-1.5 p-1 rounded bg-slate-950/70 hover:bg-rose-600 text-white transition-colors"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+
+                        {/* Per-image scan status overlay */}
+                        {img.status === 'scanning' && (
+                          <div className="absolute inset-0 bg-slate-950/60 flex flex-col items-center justify-center gap-1 text-white text-[11px] font-medium">
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <span>Đang quét...</span>
+                          </div>
+                        )}
+                        {img.status === 'done' && (
+                          <div className="absolute bottom-0 inset-x-0 px-2 py-1 bg-emerald-700/90 text-white text-[10px] font-medium flex items-center gap-1 tabular-nums">
+                            <Check className="w-3 h-3 shrink-0" />
+                            <span className="truncate">{img.extractedCount ?? 0} từ</span>
+                          </div>
+                        )}
+                        {img.status === 'error' && (
+                          <div className="absolute bottom-0 inset-x-0 px-2 py-1 bg-amber-600/95 text-white text-[10px] font-medium truncate">
+                            Lỗi quét
+                          </div>
+                        )}
+                      </div>
+                    ))}
+
+                    {!scanBusy && images.length < MAX_QUEUED_SCAN_IMAGES && (
+                      <button
+                        type="button"
+                        onClick={() => fileInputRef.current?.click()}
+                        className="aspect-4/3 rounded-lg border border-dashed border-slate-300 hover:border-sky-500 hover:bg-sky-50/50 bg-white flex flex-col items-center justify-center gap-1 text-xs font-medium text-slate-600 hover:text-sky-700 transition-colors"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Thêm ảnh</span>
+                      </button>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => fileInputRef.current?.click()}
-                      className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors"
+                      disabled={scanBusy || images.length >= MAX_QUEUED_SCAN_IMAGES}
+                      className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors disabled:opacity-50"
                     >
-                      Đổi ảnh khác
+                      Chọn thêm ảnh
                     </button>
                     <button
                       type="button"
                       onClick={() => onRunPhotoScan()}
                       disabled={scanBusy}
-                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors disabled:opacity-60"
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors disabled:opacity-60 whitespace-nowrap"
                     >
                       {scanBusy ? (
                         <>
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                          AI đang đọc bảng...
+                          AI đang đọc {images.length} ảnh...
                         </>
                       ) : (
                         <>
                           <Sparkles className="w-3.5 h-3.5" />
-                          Phân tích bảng bằng AI
+                          Phân tích {images.length > 1 ? `${images.length} ảnh` : 'bảng'} bằng AI
                         </>
                       )}
                     </button>
@@ -458,10 +627,10 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
                   </div>
                   <div>
                     <p className="text-sm font-semibold text-slate-900">
-                      Kéo thả ảnh bảng học vào đây
+                      Kéo thả một hoặc nhiều ảnh bảng học vào đây
                     </p>
                     <p className="text-xs text-slate-500 mt-1">
-                      Hỗ trợ JPG, PNG, WEBP · Chữ viết tay trên bảng trắng hoặc vở ghi
+                      Chọn tối đa {MAX_QUEUED_SCAN_IMAGES} ảnh JPG, PNG, WEBP cùng lúc · AI tự gộp từ vựng & lọc trùng
                     </p>
                   </div>
                   <div className="pt-2 flex flex-wrap items-center justify-center gap-2.5">
@@ -471,7 +640,7 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
                       className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-sky-600 hover:bg-sky-700 rounded-lg transition-colors"
                     >
                       <Camera className="w-3.5 h-3.5" />
-                      Chọn ảnh từ máy
+                      Chọn nhiều ảnh từ máy
                     </button>
                     <button
                       type="button"
@@ -660,8 +829,9 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
                 </p>
                 {batchProgress && (
                   <p className="font-mono text-xs text-sky-700 tabular-nums">
-                    Đợt {batchProgress.currentBatch}/{batchProgress.totalBatches} · Đã xong{' '}
-                    {batchProgress.completedItems}/{batchProgress.totalItems} từ
+                    {progressUnit === 'ảnh'
+                      ? `Ảnh ${batchProgress.currentBatch}/${batchProgress.totalBatches} · Đã xong ${batchProgress.completedItems}/${batchProgress.totalItems} ảnh`
+                      : `Đợt ${batchProgress.currentBatch}/${batchProgress.totalBatches} · Đã xong ${batchProgress.completedItems}/${batchProgress.totalItems} từ`}
                   </p>
                 )}
               </div>
@@ -720,11 +890,13 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
                     <div className="flex items-center gap-2 font-semibold text-sky-900">
                       <Loader2 className="w-3.5 h-3.5 text-sky-600 animate-spin shrink-0" />
                       <span>
-                        Đang bổ sung tiếp đợt {batchProgress.currentBatch}/{batchProgress.totalBatches}...
+                        {progressUnit === 'ảnh'
+                          ? `Đang quét tiếp ảnh ${batchProgress.currentBatch}/${batchProgress.totalBatches}...`
+                          : `Đang bổ sung tiếp đợt ${batchProgress.currentBatch}/${batchProgress.totalBatches}...`}
                       </span>
                     </div>
                     <span className="font-mono font-semibold text-sky-800 tabular-nums">
-                      {batchProgress.completedItems}/{batchProgress.totalItems} từ ({progressPercent}%)
+                      {batchProgress.completedItems}/{batchProgress.totalItems} {progressUnit} ({progressPercent}%)
                     </span>
                   </div>
                   <div className="h-1.5 bg-sky-100 rounded-full overflow-hidden">
@@ -763,27 +935,30 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
 
               {/* Vocabulary cards to check/edit */}
               <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <p className="text-xs font-semibold text-slate-700">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-semibold text-slate-700 tabular-nums">
                     Chọn từ đưa vào danh sách ôn tập SRS ({selectedIndices.length}/{draft.vocabulary.length})
                   </p>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      onUpdateState((prev) => ({
-                        ...prev,
-                        selectedIndices:
-                          prev.selectedIndices.length === (prev.draft?.vocabulary.length || 0)
-                            ? []
-                            : (prev.draft?.vocabulary || []).map((_, i) => i),
-                      }))
-                    }
-                    className="text-xs font-medium text-sky-700 hover:underline"
-                  >
-                    {selectedIndices.length === draft.vocabulary.length
-                      ? 'Bỏ chọn tất cả'
-                      : 'Chọn tất cả'}
-                  </button>
+                  <div className="flex items-center gap-3">
+                    <AccentToggle />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateState((prev) => ({
+                          ...prev,
+                          selectedIndices:
+                            prev.selectedIndices.length === (prev.draft?.vocabulary.length || 0)
+                              ? []
+                              : (prev.draft?.vocabulary || []).map((_, i) => i),
+                        }))
+                      }
+                      className="text-xs font-medium text-sky-700 hover:underline whitespace-nowrap"
+                    >
+                      {selectedIndices.length === draft.vocabulary.length
+                        ? 'Bỏ chọn tất cả'
+                        : 'Chọn tất cả'}
+                    </button>
+                  </div>
                 </div>
 
                 <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg">
@@ -817,15 +992,32 @@ export const WhiteboardScannerView: React.FC<WhiteboardScannerViewProps> = ({
                             <span className="text-xs text-slate-400">
                               {item.partOfSpeech}
                             </span>
-                            <button
-                              type="button"
-                              onClick={() => handleSpeak(item.term)}
-                              aria-label={`Nghe mẫu từ ${item.term}`}
-                              className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-sky-700 hover:text-sky-800"
-                            >
-                              <Volume2 className="w-3.5 h-3.5" />
-                              {speakingTerm === item.term ? 'Đang phát...' : 'Nghe'}
-                            </button>
+                            <div className="ml-auto flex items-center gap-2.5">
+                              <button
+                                type="button"
+                                onClick={() => handleSpeak(item.term, 'fast')}
+                                aria-label={`Nghe mẫu từ ${item.term}`}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-sky-700 hover:text-sky-800 whitespace-nowrap"
+                              >
+                                <Volume2 className="w-3.5 h-3.5" />
+                                {speakingTerm === item.term ? 'Đang phát...' : 'Nghe'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleSpeak(item.term, 'ai')}
+                                disabled={aiSpeakingTerm === item.term}
+                                title="Nghe phát âm bằng giọng AI bản ngữ (lưu cache cứng)"
+                                aria-label={`Nghe AI từ ${item.term}`}
+                                className="inline-flex items-center gap-1 text-xs font-medium text-slate-500 hover:text-sky-700 whitespace-nowrap disabled:opacity-60"
+                              >
+                                {aiSpeakingTerm === item.term ? (
+                                  <Loader2 className="w-3 h-3 animate-spin text-sky-600" />
+                                ) : (
+                                  <Sparkles className="w-3 h-3" />
+                                )}
+                                AI
+                              </button>
+                            </div>
                           </div>
 
                           <input
