@@ -3,6 +3,7 @@ import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebas
 import { Check, Loader2, X } from 'lucide-react';
 import { auth, googleProvider } from './lib/firebase';
 import {
+  deleteLessonInCloud,
   deleteVocabInCloud,
   loadCloudWorkspace,
   loadGuestState,
@@ -10,8 +11,10 @@ import {
   saveLessonToCloud,
   saveVocabItemsToCloud,
   updateProfileStatsInCloud,
+  updateVocabDetailsInCloud,
   updateVocabSrsInCloud,
 } from './lib/storageService';
+import { stopActiveAudio } from './lib/audioPlayer';
 import {
   createPodcastOnServer,
   enrichManualVocab,
@@ -296,6 +299,45 @@ function BoardLingoApp() {
     }
   }
 
+  async function handleUpdateVocab(
+    id: string,
+    updated: Pick<
+      VocabItem,
+      | 'term'
+      | 'ipa'
+      | 'partOfSpeech'
+      | 'meaningVi'
+      | 'exampleEn'
+      | 'exampleVi'
+      | 'collocations'
+      | 'pronunciationTip'
+    >,
+  ): Promise<void> {
+    const prevVocab = vocab;
+    const nowMs = Date.now();
+    setSyncNotice(null);
+    setVocab((prev) =>
+      prev.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              ...updated,
+              updatedAtMs: nowMs,
+            }
+          : item,
+      ),
+    );
+    if (user) {
+      try {
+        await updateVocabDetailsInCloud(user.uid, id, updated);
+      } catch (err) {
+        setVocab(prevVocab);
+        setSyncNotice('Không thể lưu chỉnh sửa từ vựng lên Cloud lúc này.');
+        throw err;
+      }
+    }
+  }
+
   async function handleSaveExtractedLesson(payload: {
     draft: ScannedWhiteboardDraft;
     selectedIndices: number[];
@@ -364,7 +406,7 @@ function BoardLingoApp() {
       sceneKey: payload.draft.sceneKey,
       summaryVi: payload.draft.summaryVi,
       grammarNotes: payload.draft.grammarNotes.slice(0, 8),
-      targetTerms: pickedItems.map((v) => v.term).slice(0, 25),
+      targetTerms: pickedItems.map((v) => v.term).slice(0, 30),
       dialogueLines: payload.generatedDialogue?.dialogueLines?.length
         ? payload.generatedDialogue.dialogueLines
         : fallbackLines,
@@ -794,7 +836,7 @@ function BoardLingoApp() {
     const presetCfg = resolvePodcastPreset(params.durationPreset);
     const chosenTerms =
       params.selectedVocab && params.selectedVocab.length > 0
-        ? params.selectedVocab.slice(0, Math.max(15, presetCfg.targetVocabCount))
+        ? params.selectedVocab.slice(0, presetCfg.maxVocabCount)
         : selectPodcastVocabBySrsPriority(vocab, presetCfg.targetVocabCount).selected.map((v) => ({
             term: v.term,
             meaningVi: v.meaningVi,
@@ -977,6 +1019,30 @@ function BoardLingoApp() {
     setPodcastCacheVersion((v) => v + 1);
   }
 
+  async function handleDeleteLesson(lessonId: string): Promise<void> {
+    stopActiveAudio();
+    const prevLessons = lessons;
+    setSyncNotice(null);
+    setLessons((prev) => prev.filter((item) => item.id !== lessonId));
+    if (focusedLessonId === lessonId) {
+      setFocusedLessonId(null);
+    }
+    if (audioGenLessonId === lessonId) {
+      setAudioGenLessonId(null);
+      setAudioGenProgress(null);
+      setAudioGenError(null);
+    }
+    try {
+      if (user) {
+        await deleteLessonInCloud(user.uid, lessonId);
+      }
+      await handleDeleteCachedPodcast(lessonId);
+    } catch {
+      setLessons(prevLessons);
+      setSyncNotice('Không thể xóa bài shadowing trên Cloud lúc này. Vui lòng thử lại.');
+    }
+  }
+
   async function handleSaveShadowWordToVault(word: {
     term: string;
     ipa: string;
@@ -1149,6 +1215,7 @@ function BoardLingoApp() {
             lessons={lessons}
             onNavigate={setActiveTab}
             onAddManualWord={handleAddManualWord}
+            onUpdateVocab={handleUpdateVocab}
             onDeleteVocab={handleDeleteVocab}
             onOpenLessonInShadowing={handleOpenLessonInShadowing}
           />
@@ -1170,6 +1237,8 @@ function BoardLingoApp() {
           <SrsReviewView
             vocab={vocab}
             onRateVocab={handleRateVocab}
+            onUpdateVocab={handleUpdateVocab}
+            onDeleteVocab={handleDeleteVocab}
             onGoToPractice={() => setActiveTab('practice')}
           />
         )}
@@ -1190,6 +1259,7 @@ function BoardLingoApp() {
             onGenerateEpisode={handleGenerateShadowingEpisode}
             onSynthesizePodcast={handleSynthesizeExistingPodcast}
             onDeleteCachedPodcast={handleDeleteCachedPodcast}
+            onDeleteLesson={handleDeleteLesson}
             onClearEpisodeGenError={() => setEpisodeGenError(null)}
             onSaveWordToVault={handleSaveShadowWordToVault}
           />

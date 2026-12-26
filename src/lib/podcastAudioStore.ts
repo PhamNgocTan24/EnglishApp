@@ -1,9 +1,19 @@
 import type { PodcastDurationPreset } from '../utils/wavConcat';
 import type { LineSampleRange } from '../utils/audioBatchSplit';
 
-const DB_NAME = 'boardlingo_podcast_media_v1';
+const DB_NAME = 'boardlingo_podcast_media_v2';
+const LEGACY_DB_NAME = 'boardlingo_podcast_media_v1';
 const STORE_NAME = 'podcast_audios';
 const DB_VERSION = 1;
+
+// Purge legacy v1 podcast WAVs (generated before speaker-prefix fix) so they never re-hydrate stale audio
+if (typeof indexedDB !== 'undefined') {
+  try {
+    indexedDB.deleteDatabase(LEGACY_DB_NAME);
+  } catch {
+    // Ignore storage cleanup errors
+  }
+}
 
 export interface StoredPodcastAudio {
   lessonId: string;

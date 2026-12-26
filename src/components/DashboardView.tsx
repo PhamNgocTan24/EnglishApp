@@ -4,6 +4,7 @@ import {
   Camera,
   Headphones,
   Loader2,
+  Pencil,
   Plus,
   Search,
   Sparkles,
@@ -21,6 +22,7 @@ import { SAMPLE_WHITEBOARD_IMAGE } from '../data/seedData';
 import { playEnglishSpeech } from '../lib/audioPlayer';
 import type { AppTab } from './TopNav';
 import { AccentToggle } from './AccentToggle';
+import { VocabEditForm, type VocabEditableFields } from './VocabEditForm';
 
 interface DashboardViewProps {
   profile: UserProfile;
@@ -35,6 +37,7 @@ interface DashboardViewProps {
     exampleEn: string;
     exampleVi: string;
   }) => void;
+  onUpdateVocab: (id: string, updated: VocabEditableFields) => Promise<void>;
   onDeleteVocab: (id: string) => void;
   onOpenLessonInShadowing: (lessonId: string) => void;
 }
@@ -47,6 +50,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   lessons,
   onNavigate,
   onAddManualWord,
+  onUpdateVocab,
   onDeleteVocab,
   onOpenLessonInShadowing,
 }) => {
@@ -55,6 +59,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [speakingId, setSpeakingId] = useState<string | null>(null);
   const [aiSpeakingId, setAiSpeakingId] = useState<string | null>(null);
   const [showAddForm, setShowAddForm] = useState(false);
+  const [editingVocabId, setEditingVocabId] = useState<string | null>(null);
+  const [confirmDeleteVocabId, setConfirmDeleteVocabId] = useState<string | null>(null);
 
   // Manual add form state
   const [newTerm, setNewTerm] = useState('');
@@ -536,6 +542,18 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             {filteredVocab.map((item) => {
               const isDue = item.nextReviewAt <= nowMs;
               const stageInfo = SRS_LEVEL_LABELS[item.srsLevel] || SRS_LEVEL_LABELS[1];
+              if (editingVocabId === item.id) {
+                return (
+                  <div key={item.id} className="py-3">
+                    <VocabEditForm
+                      item={item}
+                      compact
+                      onSave={onUpdateVocab}
+                      onCancel={() => setEditingVocabId(null)}
+                    />
+                  </div>
+                );
+              }
               return (
                 <article
                   key={item.id}
@@ -601,12 +619,47 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     </button>
                     <button
                       type="button"
-                      onClick={() => onDeleteVocab(item.id)}
-                      aria-label={`Xóa từ ${item.term}`}
-                      className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
+                      onClick={() => {
+                        setConfirmDeleteVocabId(null);
+                        setEditingVocabId(item.id);
+                      }}
+                      aria-label={`Chỉnh sửa từ ${item.term}`}
+                      title="Chỉnh sửa từ vựng"
+                      className="p-2 text-slate-400 hover:text-sky-700 hover:bg-sky-50 rounded-md transition-colors"
                     >
-                      <Trash2 className="w-4 h-4" />
+                      <Pencil className="w-4 h-4" />
                     </button>
+                    {confirmDeleteVocabId === item.id ? (
+                      <div className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-rose-200 bg-rose-50 text-xs">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onDeleteVocab(item.id);
+                            setConfirmDeleteVocabId(null);
+                          }}
+                          className="px-2 py-0.5 font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded transition-colors whitespace-nowrap"
+                        >
+                          Xóa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteVocabId(null)}
+                          className="px-1 py-0.5 text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteVocabId(item.id)}
+                        aria-label={`Xóa từ ${item.term}`}
+                        title="Xóa từ vựng"
+                        className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-md transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                   </div>
                 </article>
               );

@@ -6,6 +6,8 @@ export interface PodcastPresetConfig {
   approxMinutesLabel: string;
   targetLines: number;
   targetVocabCount: number;
+  minVocabCount: number;
+  maxVocabCount: number;
   vocabCountLabelVi: string;
   wordsPerLineRange: [number, number];
   defaultLineDurationSec: number;
@@ -18,7 +20,9 @@ export const PODCAST_PRESETS: Record<PodcastDurationPreset, PodcastPresetConfig>
     approxMinutesLabel: '~1 phút',
     targetLines: 8,
     targetVocabCount: 6,
-    vocabCountLabelVi: '5–6 từ',
+    minVocabCount: 3,
+    maxVocabCount: 8,
+    vocabCountLabelVi: '3–8 từ (gợi ý 5–6)',
     wordsPerLineRange: [12, 20],
     defaultLineDurationSec: 7,
   },
@@ -27,18 +31,22 @@ export const PODCAST_PRESETS: Record<PodcastDurationPreset, PodcastPresetConfig>
     labelVi: 'Trung bình (~3 phút)',
     approxMinutesLabel: '~3 phút',
     targetLines: 16,
-    targetVocabCount: 10,
-    vocabCountLabelVi: '10 từ',
+    targetVocabCount: 15,
+    minVocabCount: 9,
+    maxVocabCount: 15,
+    vocabCountLabelVi: '9–15 từ',
     wordsPerLineRange: [22, 32],
     defaultLineDurationSec: 11,
   },
   '5m': {
     preset: '5m',
-    labelVi: 'Dài (~5 phút)',
-    approxMinutesLabel: '~5 phút',
+    labelVi: 'Dài (5 phút+)',
+    approxMinutesLabel: '5 phút+',
     targetLines: 24,
-    targetVocabCount: 15,
-    vocabCountLabelVi: '15 từ',
+    targetVocabCount: 22,
+    minVocabCount: 16,
+    maxVocabCount: 30,
+    vocabCountLabelVi: '16–30 từ',
     wordsPerLineRange: [26, 38],
     defaultLineDurationSec: 13,
   },
@@ -48,6 +56,33 @@ export function resolvePodcastPreset(raw?: string): PodcastPresetConfig {
   if (raw === '3m') return PODCAST_PRESETS['3m'];
   if (raw === '5m') return PODCAST_PRESETS['5m'];
   return PODCAST_PRESETS['1m'];
+}
+
+export function resolveDurationPresetForWordCount(wordCount: number): PodcastDurationPreset {
+  const safe = Math.max(1, Math.round(wordCount));
+  if (safe <= PODCAST_PRESETS['1m'].maxVocabCount) return '1m';
+  if (safe <= PODCAST_PRESETS['3m'].maxVocabCount) return '3m';
+  return '5m';
+}
+
+export function clampWordCountForPreset(
+  wordCount: number,
+  preset: PodcastDurationPreset,
+): number {
+  const cfg = PODCAST_PRESETS[preset];
+  return Math.min(cfg.maxVocabCount, Math.max(cfg.minVocabCount, Math.round(wordCount)));
+}
+
+export function resolveTargetLinesForWordCount(
+  preset: PodcastDurationPreset,
+  wordCount: number,
+): number {
+  const safe = Math.max(1, Math.round(wordCount));
+  if (preset === '1m') return safe >= 7 ? 10 : 8;
+  if (preset === '3m') return safe >= 13 ? 18 : 16;
+  if (safe >= 24) return 30;
+  if (safe >= 19) return 26;
+  return 24;
 }
 
 interface ParsedWav {
@@ -190,10 +225,10 @@ export function concatenateWavBuffers(
 }
 
 /**
- * Splits dialogue lines into compact TTS segments (default 6 lines per segment)
- * so multi-minute 16–24 turn podcasts synthesize reliably with live progress.
+ * Splits dialogue lines into compact TTS segments (default 10 lines per segment)
+ * so 1m (8–10 lines), 3m (16–18 lines), and 5m+ (24–30 lines) podcasts use only 1–3 AI TTS calls.
  */
-export function chunkDialogueForTts<T>(lines: T[], linesPerSegment = 6): T[][] {
+export function chunkDialogueForTts<T>(lines: T[], linesPerSegment = 10): T[][] {
   const size = Math.max(1, Math.floor(linesPerSegment));
   const segments: T[][] = [];
   for (let i = 0; i < lines.length; i += size) {

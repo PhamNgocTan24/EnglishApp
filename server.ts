@@ -11,12 +11,19 @@ import {
   concatenateWavBuffers,
   parseWavBuffer,
   resolvePodcastPreset,
+  resolveTargetLinesForWordCount,
 } from './src/utils/wavConcat.ts';
 import {
   computeBatchLineSampleRanges,
   splitBatchPcmIntoLines,
   type LineSampleRange,
 } from './src/utils/audioBatchSplit.ts';
+import {
+  buildTtsCacheKey,
+  stripLeadingSpeakerLabel,
+  type EnglishAccent,
+  type TtsVoiceName,
+} from './src/utils/audioHelpers.ts';
 import {
   generateVietnamesePronunciationTip,
   getLemmaCandidates,
@@ -79,6 +86,26 @@ function isTransientAiError(err: unknown): boolean {
 
 async function sleepMs(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function runWithConcurrency<T, R>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const currentIdx = nextIdx++;
+        results[currentIdx] = await worker(items[currentIdx], currentIdx);
+      }
+    }),
+  );
+  return results;
 }
 
 async function runWithTimeout<T>(
@@ -306,8 +333,8 @@ async function startServer() {
   const MAX_SERVER_TTS_PCM_CACHE = 120;
   const TTS_PCM_CACHE_TTL_MS = 60 * 60 * 1000;
 
-  function buildServerTtsCacheKey(accent: string, voice: string, text: string): string {
-    return `${accent}::${voice}::${text.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+  function buildServerTtsCacheKey(accent: EnglishAccent, voice: TtsVoiceName, text: string): string {
+    return buildTtsCacheKey(accent, voice, text);
   }
 
   function getWarmTtsPcm(key: string): Buffer | null {
@@ -530,10 +557,15 @@ Hãy bổ sung đầy đủ thông tin học thuật chuẩn xác cho TẤT CẢ
     }
 
     const presetCfg = resolvePodcastPreset(durationPreset);
-    const maxVocabForPreset = Math.max(15, presetCfg.targetVocabCount);
+    const maxVocabForPreset = Math.max(30, presetCfg.maxVocabCount);
     const normalizedVocab = vocabTerms
       .filter((v) => v && typeof v.term === 'string' && v.term.trim().length > 0)
       .slice(0, maxVocabForPreset);
+
+    const targetLines = resolveTargetLinesForWordCount(
+      presetCfg.preset,
+      normalizedVocab.length,
+    );
 
     const formatTermList = (items: Array<{ term: string; meaningVi?: string }>) =>
       items.map((v) => `${v.term.trim()}${v.meaningVi ? ` (${v.meaningVi.trim()})` : ''}`).join(', ');
@@ -543,8 +575,8 @@ Hãy bổ sung đầy đủ thông tin học thuật chuẩn xác cho TẤT CẢ
     const customTopic = hasCustomTopic ? topic!.trim() : '';
 
     const [minWords, maxWords] = presetCfg.wordsPerLineRange;
-    const isTwoPartScript = presetCfg.targetLines >= 20;
-    const firstPartCount = isTwoPartScript ? 12 : presetCfg.targetLines;
+    const isTwoPartScript = targetLines >= 20;
+    const firstPartCount = isTwoPartScript ? Math.ceil(targetLines / 2) : targetLines;
 
     const part1Vocab = isTwoPartScript && normalizedVocab.length > 8
       ? normalizedVocab.slice(0, Math.ceil(normalizedVocab.length / 2))
@@ -579,7 +611,7 @@ Yêu cầu chất lượng kịch bản:
 - Nếu các từ vựng khác lĩnh vực, hãy dùng cách ví von thông minh, tình huống trớ trêu hoặc chuyển cảnh duyên dáng để nối chúng lại cực kỳ logic — tuyệt đối không nói lan man rời rạc.
 - BẮT BUỘC mọi phần tiếng Việt (topic, textVi, summaryVi, grammarNotes) viết tiếng Việt có ĐẦY ĐỦ dấu thanh chuẩn UTF-8.
 - Tạo đúng ${firstPartCount} lượt thoại tự nhiên (mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh, xen kẽ Alex và Maya).
-- Với mỗi lượt thoại cung cấp: speaker ("Alex" hoặc "Maya"), textEn, textVi, ipaFocus (1 cụm từ mục tiêu kèm IPA), durationSec (số giây ước tính khoảng ${Math.max(4, presetCfg.defaultLineDurationSec - 3)}–${presetCfg.defaultLineDurationSec + 4}).
+- Với mỗi lượt thoại cung cấp: speaker ("Alex" hoặc "Maya"), textEn (TUYỆT ĐỐI KHÔNG viết tiền tố tên người nói như "Alex:" hay "Maya:" ở đầu textEn — chỉ viết đúng câu tiếng Anh nhân vật nói), textVi, ipaFocus (1 cụm từ mục tiêu kèm IPA), durationSec (số giây ước tính khoảng ${Math.max(4, presetCfg.defaultLineDurationSec - 3)}–${presetCfg.defaultLineDurationSec + 4}).
 - Cung cấp:
   - title (tiêu đề tiếng Anh cuốn hút, ngắn gọn, thể hiện tình huống câu chuyện)
   - topic (${hasCustomTopic ? `giữ sát "${customTopic}"` : 'tên tình huống ngắn gọn bằng tiếng Việt 4–8 chữ bạn vừa nghĩ ra'})
@@ -629,9 +661,9 @@ Yêu cầu chất lượng kịch bản:
       ? data.dialogueLines.slice(0, firstPartCount)
       : [];
 
-    // For 5-minute (24-turn) podcasts, generate Part 2 smoothly continuing Part 1 so all 15 words are woven in naturally
+    // For 5+ minute (24-30 turn) podcasts, generate Part 2 smoothly continuing Part 1 so all target words fit naturally
     if (isTwoPartScript && allRawLines.length > 0) {
-      const remainingCount = presetCfg.targetLines - allRawLines.length;
+      const remainingCount = targetLines - allRawLines.length;
       if (remainingCount > 0) {
         onProgress?.({
           stage: 'script',
@@ -654,7 +686,7 @@ ${lastFewLines}
 Hãy viết tiếp Phần 2 gồm đúng ${remainingCount} lượt thoại (bắt đầu bằng ${nextSpeaker}, xen kẽ Alex và Maya), đẩy cao trào câu chuyện hoặc tạo cú twist hài hước nhẹ nhàng, rồi chốt lại bài học/câu nói đùa duyên dáng để kết thúc tập Podcast thật tự nhiên.
 BẮT BUỘC lồng ghép tự nhiên nhóm từ vựng còn lại này: ${formatTermList(part2Vocab)}.
 Có thể nhắc lại nhẹ 1–2 từ ở Phần 1 để câu chuyện liền mạch (toàn bộ bộ từ: ${allTermList}).
-Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC viết tiếng Việt có đầy đủ dấu thanh chuẩn UTF-8.`;
+Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. TUYỆT ĐỐI KHÔNG viết tên nhân vật ("Alex:", "Maya:") ở đầu textEn. BẮT BUỘC viết tiếng Việt có đầy đủ dấu thanh chuẩn UTF-8.`;
 
         try {
           const interaction2 = await createTextInteractionResilient({
@@ -689,7 +721,7 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
     }
 
     let cursorSec = 0;
-    const normalizedLines = allRawLines.slice(0, 24).map((line, idx) => {
+    const normalizedLines = allRawLines.slice(0, 32).map((line, idx) => {
       const dur = Math.max(
         3,
         Math.min(18, Math.round(line.durationSec || presetCfg.defaultLineDurationSec)),
@@ -700,7 +732,7 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       return {
         id: `line-${idx + 1}`,
         speaker: (line.speaker === 'Alex' ? 'Alex' : 'Maya') as 'Alex' | 'Maya',
-        textEn: line.textEn,
+        textEn: stripLeadingSpeakerLabel(String(line.textEn || '')),
         textVi: line.textVi,
         ipaFocus: line.ipaFocus || '',
         startSec,
@@ -728,9 +760,56 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
     };
   }
 
+  async function synthesizeSingleLineLiteWav(
+    text: string,
+    speaker: 'Alex' | 'Maya',
+    accent: EnglishAccent = 'en-US',
+  ): Promise<Uint8Array> {
+    const cleanText = stripLeadingSpeakerLabel(text).slice(0, 360);
+    const voice: TtsVoiceName = speaker === 'Alex' ? 'Puck' : 'Kore';
+    const accentLabel = accent === 'en-GB' ? 'British English' : 'American English';
+    const interaction = await runWithTimeout(
+      (signal) =>
+        audioAi.interactions.create(
+          {
+            model: 'gemini-3.8-flash-lite-tts',
+            input: [
+              {
+                type: 'text' as const,
+                text: cleanText,
+                annotations: [
+                  {
+                    type: 'speech_metadata' as const,
+                    style:
+                      speaker === 'Alex'
+                        ? `Warm, articulate ${accentLabel} podcast host at natural conversational pace`
+                        : `Friendly, clear ${accentLabel} podcast co-host with expressive natural intonation`,
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio' },
+            generation_config: {
+              speech_config: [{ language: accent, voice }],
+            },
+            store: false,
+          } as Parameters<typeof audioAi.interactions.create>[0],
+          { signal } as Record<string, unknown>,
+        ),
+      35000,
+      `tts-lite-line`,
+    );
+    const b64 = (interaction as { output_audio?: { data?: string } })?.output_audio?.data;
+    if (!b64) {
+      throw new Error('Không thể tổng hợp giọng đọc cho lượt thoại.');
+    }
+    return new Uint8Array(Buffer.from(b64, 'base64'));
+  }
+
   /**
-   * Synthesizes a multi-turn dual-speaker podcast audio file on the server in compact 6-turn segments,
+   * Synthesizes a multi-turn dual-speaker podcast audio file on the server in 10-turn segments,
    * concatenates the resulting 24kHz WAV buffers into one seamless file, and serves it via binary URL.
+   * Automatically falls back to concurrent per-line gemini-3.8-flash-lite-tts if flash-tts hits quota limits.
    */
   async function synthesizeChunkedDialogueAudio(
     lines: Array<{ speaker: string; textEn: string }>,
@@ -743,15 +822,24 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
     sizeBytes: number;
     lineRanges: LineSampleRange[];
   }> {
-    const safeLines = lines.slice(0, 24).filter((l) => l.textEn?.trim());
+    const safeLines = lines
+      .slice(0, 32)
+      .map((l) => ({
+        speaker: (l.speaker === 'Alex' ? 'Alex' : 'Maya') as 'Alex' | 'Maya',
+        textEn: stripLeadingSpeakerLabel(String(l.textEn || '')),
+      }))
+      .filter((l) => l.textEn.length > 0);
     if (safeLines.length === 0) {
       throw Object.assign(new Error('Thiếu kịch bản hội thoại để tổng hợp giọng đọc.'), {
         httpStatus: 400,
       });
     }
 
-    const segments = chunkDialogueForTts(safeLines, 6);
+    const segments = chunkDialogueForTts(safeLines, 10);
     const wavBuffers: Uint8Array[] = [];
+    // Track whether each wavBuffer is a multi-line segment or an exact single-line WAV (from lite fallback)
+    const wavMeta: Array<{ lines: Array<{ speaker: 'Alex' | 'Maya'; textEn: string }>; exactSingleLine: boolean }> = [];
+    let flashTtsQuotaExhausted = false;
 
     for (let sIdx = 0; sIdx < segments.length; sIdx++) {
       onProgress?.({
@@ -762,68 +850,82 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       });
 
       const segmentLines = segments[sIdx];
-      const inputBlocks = segmentLines.map((line) => {
-        const spk = line.speaker === 'Alex' ? 'Alex' : 'Maya';
-        return {
+      let segmentAudioBase64: string | undefined;
+      let lastErr: unknown;
+
+      if (!flashTtsQuotaExhausted) {
+        const inputBlocks = segmentLines.map((line) => ({
           type: 'text' as const,
-          text: `${spk}: ${line.textEn.trim().slice(0, 360)}`,
+          text: line.textEn.slice(0, 360),
           annotations: [
             {
               type: 'speech_metadata' as const,
-              speaker: spk,
+              speaker: line.speaker,
               style:
-                spk === 'Alex'
+                line.speaker === 'Alex'
                   ? 'Warm, articulate American English podcast host at natural conversational pace'
                   : 'Friendly, clear English podcast co-host with expressive natural intonation',
             },
           ],
-        };
-      });
+        }));
 
-      let segmentAudioBase64: string | undefined;
-      let lastErr: unknown;
-
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) await sleepMs(800);
-        try {
-          const interaction = await runWithTimeout(
-            (signal) =>
-              audioAi.interactions.create(
-                {
-                  model: 'gemini-3.8-flash-tts',
-                  input: inputBlocks,
-                  response_format: { type: 'audio' },
-                  generation_config: {
-                    speech_config: {
-                      speakers: [
-                        { speaker: 'Alex', voice: 'Puck' },
-                        { speaker: 'Maya', voice: 'Kore' },
-                      ],
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (attempt > 0) await sleepMs(800);
+          try {
+            const interaction = await runWithTimeout(
+              (signal) =>
+                audioAi.interactions.create(
+                  {
+                    model: 'gemini-3.8-flash-tts',
+                    input: inputBlocks,
+                    response_format: { type: 'audio' },
+                    generation_config: {
+                      speech_config: {
+                        speakers: [
+                          { speaker: 'Alex', voice: 'Puck' },
+                          { speaker: 'Maya', voice: 'Kore' },
+                        ],
+                      },
                     },
-                  },
-                  store: false,
-                } as Parameters<typeof audioAi.interactions.create>[0],
-                { signal } as Record<string, unknown>,
-              ),
-            45000,
-            `tts-segment-${sIdx + 1}`,
-          );
-          const outputAudio = (interaction as { output_audio?: { data?: string } })?.output_audio;
-          if (outputAudio?.data) {
-            segmentAudioBase64 = outputAudio.data;
-            break;
+                    store: false,
+                  } as Parameters<typeof audioAi.interactions.create>[0],
+                  { signal } as Record<string, unknown>,
+                ),
+              70000,
+              `tts-segment-${sIdx + 1}`,
+            );
+            const outputAudio = (interaction as { output_audio?: { data?: string } })?.output_audio;
+            if (outputAudio?.data) {
+              segmentAudioBase64 = outputAudio.data;
+              break;
+            }
+          } catch (err) {
+            lastErr = err;
+            const errMsg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+            if (errMsg.includes('429') || errMsg.includes('rate limit') || errMsg.includes('resource_exhausted')) {
+              flashTtsQuotaExhausted = true;
+              break;
+            }
+            if (!isTransientAiError(err)) throw err;
           }
-        } catch (err) {
-          lastErr = err;
-          if (!isTransientAiError(err)) throw err;
         }
       }
 
-      if (!segmentAudioBase64) {
+      if (segmentAudioBase64) {
+        wavBuffers.push(new Uint8Array(Buffer.from(segmentAudioBase64, 'base64')));
+        wavMeta.push({ lines: segmentLines, exactSingleLine: false });
+      } else if (flashTtsQuotaExhausted) {
+        // Fallback to gemini-3.8-flash-lite-tts per turn with bounded concurrency (preserves order & exact boundaries)
+        const fallbackWavs = await runWithConcurrency(segmentLines, 4, (line) =>
+          synthesizeSingleLineLiteWav(line.textEn, line.speaker, 'en-US'),
+        );
+        for (let i = 0; i < segmentLines.length; i++) {
+          wavBuffers.push(fallbackWavs[i]);
+          wavMeta.push({ lines: [segmentLines[i]], exactSingleLine: true });
+        }
+      } else {
         throw lastErr || new Error(`Không thể tổng hợp giọng đọc ở chặng ${sIdx + 1}.`);
       }
-
-      wavBuffers.push(new Uint8Array(Buffer.from(segmentAudioBase64, 'base64')));
     }
 
     onProgress?.({
@@ -833,27 +935,35 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       totalSteps: segments.length,
     });
 
-    const gapMs = 300;
+    const gapMs = 280;
     const lineRanges: LineSampleRange[] = [];
     let runningSampleOffset = 0;
 
-    for (let sIdx = 0; sIdx < wavBuffers.length; sIdx++) {
-      const parsedSeg = parseWavBuffer(wavBuffers[sIdx]);
+    for (let bIdx = 0; bIdx < wavBuffers.length; bIdx++) {
+      const parsedSeg = parseWavBuffer(wavBuffers[bIdx]);
       const bytesPerFrame = (parsedSeg.numChannels * parsedSeg.bitsPerSample) / 8;
       const segSamples = Math.floor(parsedSeg.pcmData.byteLength / bytesPerFrame);
-      const localRanges = computeBatchLineSampleRanges(
-        parsedSeg.pcmData,
-        segments[sIdx].map((l) => l.textEn),
-        parsedSeg.sampleRate,
-      );
-      for (const r of localRanges) {
+      const meta = wavMeta[bIdx];
+      if (meta.exactSingleLine || meta.lines.length === 1) {
         lineRanges.push({
-          startSample: runningSampleOffset + r.startSample,
-          endSample: runningSampleOffset + r.endSample,
+          startSample: runningSampleOffset,
+          endSample: runningSampleOffset + segSamples,
         });
+      } else {
+        const localRanges = computeBatchLineSampleRanges(
+          parsedSeg.pcmData,
+          meta.lines.map((l) => l.textEn),
+          parsedSeg.sampleRate,
+        );
+        for (const r of localRanges) {
+          lineRanges.push({
+            startSample: runningSampleOffset + r.startSample,
+            endSample: runningSampleOffset + r.endSample,
+          });
+        }
       }
       const gapFrames = Math.max(0, Math.round((parsedSeg.sampleRate * gapMs) / 1000));
-      runningSampleOffset += segSamples + (sIdx < wavBuffers.length - 1 ? gapFrames : 0);
+      runningSampleOffset += segSamples + (bIdx < wavBuffers.length - 1 ? gapFrames : 0);
     }
 
     const { wav, durationSec } = concatenateWavBuffers(wavBuffers, gapMs);
@@ -922,6 +1032,92 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       executeGenerateLesson(req.body, setProgress),
     );
     res.status(202).json({ jobId: job.id, status: job.status });
+  });
+
+  // Ultra-light AI endpoint: groups a learner's vocabulary pool into one coherent theme set
+  app.post('/api/ai/group-vocab-by-theme', async (req, res) => {
+    if (!assertApiKeyConfigured(res)) return;
+    const { vocab, targetCount, preferredTopic } = (req.body || {}) as {
+      vocab?: Array<{ id?: string; term?: string; meaningVi?: string }>;
+      targetCount?: number;
+      preferredTopic?: string;
+    };
+    if (!Array.isArray(vocab) || vocab.length === 0) {
+      res.status(400).json({ error: 'Kho từ vựng trống, không thể lọc chủ đề.' });
+      return;
+    }
+
+    const safePool = vocab
+      .filter((v) => v && typeof v.id === 'string' && typeof v.term === 'string' && v.term.trim())
+      .slice(0, 120);
+    const safeTarget = Math.min(safePool.length, Math.max(1, Math.min(30, Math.round(Number(targetCount) || 6))));
+    const numberedList = safePool
+      .map((v, idx) => `${idx}: ${v.term!.trim()}${v.meaningVi ? ` — ${v.meaningVi.trim().slice(0, 50)}` : ''}`)
+      .join('\n');
+    const topicHint = typeof preferredTopic === 'string' && preferredTopic.trim()
+      ? `Chủ đề ưu tiên của người dùng: "${preferredTopic.trim().slice(0, 100)}".`
+      : 'Tự chọn một chủ đề đời thường hoặc công sở gắn kết chặt chẽ nhất từ danh sách.';
+
+    try {
+      const interaction = await createTextInteractionResilient({
+        input: `Chọn đúng ${safeTarget} từ vựng CÓ LIÊN QUAN CHẶT CHẼ VỀ CHỦ ĐỀ NHẤT từ danh sách dưới đây để viết một hội thoại Shadowing tự nhiên.
+${topicHint}
+Chỉ trả về JSON gồm:
+- themeLabelVi: tên chủ đề ngắn gọn (3–7 chữ tiếng Việt có dấu)
+- selectedIndices: mảng đúng ${safeTarget} số nguyên (chỉ mục từ danh sách, không trùng)
+- reasonVi: 1 câu ngắn giải thích vì sao nhóm từ này đi cùng nhau tự nhiên
+
+Danh sách từ:
+${numberedList}`,
+        thinking_level: 'low',
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: {
+            type: 'object',
+            properties: {
+              themeLabelVi: { type: 'string' },
+              selectedIndices: { type: 'array', items: { type: 'integer' } },
+              reasonVi: { type: 'string' },
+            },
+            required: ['themeLabelVi', 'selectedIndices', 'reasonVi'],
+          },
+        },
+      });
+
+      const raw = interaction.output_text?.trim();
+      if (!raw) {
+        throw new Error('Phản hồi AI rỗng.');
+      }
+      const parsed = JSON.parse(raw) as {
+        themeLabelVi?: string;
+        selectedIndices?: number[];
+        reasonVi?: string;
+      };
+      const uniqueIds: string[] = [];
+      const seen = new Set<string>();
+      for (const rawIdx of Array.isArray(parsed.selectedIndices) ? parsed.selectedIndices : []) {
+        const idx = Math.floor(Number(rawIdx));
+        if (idx >= 0 && idx < safePool.length) {
+          const id = safePool[idx].id!;
+          if (!seen.has(id)) {
+            seen.add(id);
+            uniqueIds.push(id);
+          }
+        }
+        if (uniqueIds.length >= safeTarget) break;
+      }
+
+      res.json({
+        themeLabelVi: String(parsed.themeLabelVi || 'Nhóm từ theo chủ đề AI').slice(0, 80),
+        selectedIds: uniqueIds,
+        reasonVi: String(parsed.reasonVi || '').slice(0, 200),
+      });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Không thể lọc chủ đề bằng AI lúc này.',
+      });
+    }
   });
 
   // Server-owned end-to-end Podcast pipeline: AI writes the script AND voices it directly on the server!
@@ -1060,10 +1256,11 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
         return;
       }
 
-      const safeText = text.trim().slice(0, 450);
-      const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
-      const chosenVoice = voice && allowedVoices.includes(voice) ? voice : 'Kore';
-      const chosenAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
+      const safeText = stripLeadingSpeakerLabel(text).slice(0, 450);
+      const allowedVoices: TtsVoiceName[] = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+      const chosenVoice: TtsVoiceName =
+        voice && allowedVoices.includes(voice as TtsVoiceName) ? (voice as TtsVoiceName) : 'Kore';
+      const chosenAccent: EnglishAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
       const defaultStyle =
         chosenAccent === 'en-GB'
           ? 'Clear, natural British English teacher articulation'
@@ -1128,10 +1325,11 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       return;
     }
 
-    const safeText = text.trim().slice(0, 450);
-    const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
-    const chosenVoice = voice && allowedVoices.includes(voice) ? voice : 'Kore';
-    const chosenAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
+    const safeText = stripLeadingSpeakerLabel(text).slice(0, 450);
+    const allowedVoices: TtsVoiceName[] = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+    const chosenVoice: TtsVoiceName =
+      voice && allowedVoices.includes(voice as TtsVoiceName) ? (voice as TtsVoiceName) : 'Kore';
+    const chosenAccent: EnglishAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
     const cacheKey = buildServerTtsCacheKey(chosenAccent, chosenVoice, safeText);
 
     // L3 Server Warm Cache Hit -> flush raw PCM immediately (~30ms, 0 Gemini cost)
@@ -1264,8 +1462,8 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
     }
   });
 
-  // 3c. Batch Multi-Line Shadowing TTS (up to 5 lines in 1 single Gemini call + DSP split)
-  // Cuts RPM usage by 5x so learners never hit Free Tier 429 after 5-6 shadowing lines!
+  // 3c. Batch Multi-Line Shadowing TTS (up to 10 lines in 1 single Gemini call + DSP split)
+  // Cuts daily TTS request usage by 10x (2x vs prior 5-line batch) to maximize Free Tier quota!
   app.post('/api/ai/tts-batch', async (req, res) => {
     if (!assertApiKeyConfigured(res)) return;
 
@@ -1279,14 +1477,16 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       return;
     }
 
-    const chosenAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
-    const allowedVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
-    const normalized = lines.slice(0, 5).map((item, idx) => {
-      const safeText = String(item?.text || '').trim().slice(0, 320);
+    const chosenAccent: EnglishAccent = accent === 'en-GB' ? 'en-GB' : 'en-US';
+    const allowedVoices: TtsVoiceName[] = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
+    const normalized = lines.slice(0, 10).map((item, idx) => {
+      const safeText = stripLeadingSpeakerLabel(String(item?.text || '')).slice(0, 320);
       const speaker: 'Alex' | 'Maya' = item?.speaker === 'Alex' ? 'Alex' : 'Maya';
-      const defaultVoice = speaker === 'Alex' ? 'Puck' : 'Kore';
-      const voice =
-        item?.voice && allowedVoices.includes(item.voice) ? item.voice : defaultVoice;
+      const defaultVoice: TtsVoiceName = speaker === 'Alex' ? 'Puck' : 'Kore';
+      const voice: TtsVoiceName =
+        item?.voice && allowedVoices.includes(item.voice as TtsVoiceName)
+          ? (item.voice as TtsVoiceName)
+          : defaultVoice;
       return {
         index: idx,
         text: safeText,
@@ -1327,10 +1527,12 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
       try {
         let outputAudioBase64: string | undefined;
 
+        let handledPerLineFallback = false;
+
         if (useDualSpeaker) {
           const inputBlocks = missingItems.map((m) => ({
             type: 'text' as const,
-            text: `${m.speaker}: ${m.text}`,
+            text: stripLeadingSpeakerLabel(m.text),
             annotations: [
               {
                 type: 'speech_metadata' as const,
@@ -1343,34 +1545,68 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
             ],
           }));
 
-          const interaction = await runWithTimeout(
-            (signal) =>
-              audioAi.interactions.create(
-                {
-                  model: 'gemini-3.8-flash-tts',
-                  input: inputBlocks,
-                  response_format: { type: 'audio' },
-                  generation_config: {
-                    speech_config: {
-                      speakers: [
-                        { speaker: 'Alex', voice: 'Puck' },
-                        { speaker: 'Maya', voice: 'Kore' },
-                      ],
+          try {
+            const interaction = await runWithTimeout(
+              (signal) =>
+                audioAi.interactions.create(
+                  {
+                    model: 'gemini-3.8-flash-tts',
+                    input: inputBlocks,
+                    response_format: { type: 'audio' },
+                    generation_config: {
+                      speech_config: {
+                        speakers: [
+                          { speaker: 'Alex', voice: 'Puck' },
+                          { speaker: 'Maya', voice: 'Kore' },
+                        ],
+                      },
                     },
-                  },
-                  store: false,
-                } as Parameters<typeof audioAi.interactions.create>[0],
-                { signal } as Record<string, unknown>,
-              ),
-            35000,
-            'tts-batch-dual',
-          );
-          outputAudioBase64 = (interaction as { output_audio?: { data?: string } })?.output_audio?.data;
+                    store: false,
+                  } as Parameters<typeof audioAi.interactions.create>[0],
+                  { signal } as Record<string, unknown>,
+                ),
+              70000,
+              'tts-batch-dual',
+            );
+            outputAudioBase64 = (interaction as { output_audio?: { data?: string } })?.output_audio?.data;
+          } catch (dualErr) {
+            const msg = (dualErr instanceof Error ? dualErr.message : String(dualErr)).toLowerCase();
+            if (msg.includes('429') || msg.includes('rate limit') || msg.includes('resource_exhausted')) {
+              // Seamless fallback to gemini-3.8-flash-lite-tts with bounded concurrency (keeps Alex=Puck / Maya=Kore & exact clips)
+              const fallbackWavs = await runWithConcurrency(missingItems, 4, (item) =>
+                synthesizeSingleLineLiteWav(item.text, item.speaker, chosenAccent),
+              );
+              for (let i = 0; i < missingItems.length; i++) {
+                const item = missingItems[i];
+                const lineWav = fallbackWavs[i];
+                const parsedLine = parseWavBuffer(lineWav);
+                setWarmTtsPcm(
+                  item.cacheKey,
+                  Buffer.from(
+                    parsedLine.pcmData.buffer,
+                    parsedLine.pcmData.byteOffset,
+                    parsedLine.pcmData.byteLength,
+                  ),
+                );
+                clipsMap.set(item.index, {
+                  audioBase64: Buffer.from(
+                    lineWav.buffer,
+                    lineWav.byteOffset,
+                    lineWav.byteLength,
+                  ).toString('base64'),
+                  mimeType: 'audio/wav',
+                });
+              }
+              handledPerLineFallback = true;
+            } else {
+              throw dualErr;
+            }
+          }
         } else {
           const singleVoice = missingItems[0].voice;
           const inputBlocks = missingItems.map((m) => ({
             type: 'text' as const,
-            text: m.text,
+            text: stripLeadingSpeakerLabel(m.text),
             annotations: [
               {
                 type: 'speech_metadata' as const,
@@ -1398,39 +1634,41 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
                 } as Parameters<typeof audioAi.interactions.create>[0],
                 { signal } as Record<string, unknown>,
               ),
-            30000,
+            60000,
             'tts-batch-single',
           );
           outputAudioBase64 = (interaction as { output_audio?: { data?: string } })?.output_audio?.data;
         }
 
-        if (!outputAudioBase64) {
-          res.status(502).json({ error: 'Không tổng hợp được lô giọng đọc AI.' });
-          return;
-        }
+        if (!handledPerLineFallback) {
+          if (!outputAudioBase64) {
+            res.status(502).json({ error: 'Không tổng hợp được lô giọng đọc AI.' });
+            return;
+          }
 
-        const rawWavBytes = new Uint8Array(Buffer.from(outputAudioBase64, 'base64'));
-        const parsed = parseWavBuffer(rawWavBytes);
-        const splitPcms = splitBatchPcmIntoLines(
-          parsed.pcmData,
-          missingItems.map((m) => m.text),
-          parsed.sampleRate,
-        );
-
-        for (let i = 0; i < missingItems.length; i++) {
-          const item = missingItems[i];
-          const segPcm = splitPcms[i] || parsed.pcmData;
-          setWarmTtsPcm(item.cacheKey, Buffer.from(segPcm.buffer, segPcm.byteOffset, segPcm.byteLength));
-          const segWav = buildWavFromPcm(
-            [segPcm],
+          const rawWavBytes = new Uint8Array(Buffer.from(outputAudioBase64, 'base64'));
+          const parsed = parseWavBuffer(rawWavBytes);
+          const splitPcms = splitBatchPcmIntoLines(
+            parsed.pcmData,
+            missingItems.map((m) => m.text),
             parsed.sampleRate,
-            parsed.numChannels,
-            parsed.bitsPerSample,
           );
-          clipsMap.set(item.index, {
-            audioBase64: Buffer.from(segWav.buffer, segWav.byteOffset, segWav.byteLength).toString('base64'),
-            mimeType: 'audio/wav',
-          });
+
+          for (let i = 0; i < missingItems.length; i++) {
+            const item = missingItems[i];
+            const segPcm = splitPcms[i] || parsed.pcmData;
+            setWarmTtsPcm(item.cacheKey, Buffer.from(segPcm.buffer, segPcm.byteOffset, segPcm.byteLength));
+            const segWav = buildWavFromPcm(
+              [segPcm],
+              parsed.sampleRate,
+              parsed.numChannels,
+              parsed.bitsPerSample,
+            );
+            clipsMap.set(item.index, {
+              audioBase64: Buffer.from(segWav.buffer, segWav.byteOffset, segWav.byteLength).toString('base64'),
+              mimeType: 'audio/wav',
+            });
+          }
         }
       } catch (err) {
         const formatted = formatApiError(err);
@@ -1700,7 +1938,7 @@ Mỗi lượt khoảng ${minWords}–${maxWords} từ tiếng Anh. BẮT BUỘC 
         const spk = line.speaker === 'Alex' ? 'Alex' : 'Maya';
         return {
           type: 'text' as const,
-          text: `${spk}: ${line.textEn.trim().slice(0, 260)}`,
+          text: stripLeadingSpeakerLabel(line.textEn).slice(0, 260),
           annotations: [
             {
               type: 'speech_metadata' as const,

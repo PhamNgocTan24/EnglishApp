@@ -1,33 +1,45 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Eye,
   Loader2,
+  Mic,
+  Pencil,
   RotateCcw,
   Sparkles,
+  Square,
+  Trash2,
   Volume2,
+  VolumeX,
 } from 'lucide-react';
-import type { SrsRating, VocabItem } from '../types/learning';
+import type { ShadowScoreReport, SrsRating, VocabItem } from '../types/learning';
 import {
   calculateNextReview,
   formatIntervalVi,
   getDueVocab,
   SRS_LEVEL_LABELS,
 } from '../utils/srsEngine';
+import { buildVoicemailPromptForVocab } from '../utils/grammarAnalyzer';
+import { scoreShadowingAttempt } from '../lib/aiApi';
 import { playEnglishSpeech } from '../lib/audioPlayer';
 import { AccentToggle } from './AccentToggle';
+import { VocabEditForm, type VocabEditableFields } from './VocabEditForm';
 
 interface SrsReviewViewProps {
   vocab: VocabItem[];
   onRateVocab: (vocabId: string, rating: SrsRating) => void;
+  onUpdateVocab: (vocabId: string, updated: VocabEditableFields) => Promise<void>;
+  onDeleteVocab: (vocabId: string) => void;
   onGoToPractice: () => void;
 }
 
-type ReviewMode = 'flashcard' | 'typing';
+type ReviewMode = 'flashcard' | 'typing' | 'voicemail';
 
 export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
   vocab,
   onRateVocab,
+  onUpdateVocab,
+  onDeleteVocab,
   onGoToPractice,
 }) => {
   const [mode, setMode] = useState<ReviewMode>('flashcard');
@@ -39,10 +51,34 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
   const [typingChecked, setTypingChecked] = useState<'idle' | 'correct' | 'wrong'>('idle');
   const [speaking, setSpeaking] = useState(false);
   const [aiLoading, setAiLoading] = useState(false);
+  const [autoPronounce, setAutoPronounce] = useState(true);
+  const [isEditingCard, setIsEditingCard] = useState(false);
+  const [confirmDeleteCard, setConfirmDeleteCard] = useState(false);
+  const lastAutoSpokenKeyRef = useRef<string | null>(null);
+
+  // Voicemail speaking challenge state
+  const [vmRecording, setVmRecording] = useState(false);
+  const [vmElapsedSec, setVmElapsedSec] = useState(0);
+  const [vmLevel, setVmLevel] = useState(0);
+  const [vmAudioUrl, setVmAudioUrl] = useState<string | null>(null);
+  const [vmBlob, setVmBlob] = useState<Blob | null>(null);
+  const [vmError, setVmError] = useState<string | null>(null);
+  const [vmChecking, setVmChecking] = useState(false);
+  const [vmReport, setVmReport] = useState<ShadowScoreReport | null>(null);
+  const vmRecorderRef = useRef<MediaRecorder | null>(null);
+  const vmChunksRef = useRef<Blob[]>([]);
+  const vmTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const vmRafRef = useRef<number | null>(null);
+  const vmAudioCtxRef = useRef<AudioContext | null>(null);
 
   const dueQueue = useMemo(() => getDueVocab(vocab, Date.now()), [vocab]);
   const activeQueue = practiceAllOverride ? vocab : dueQueue;
   const currentCard = activeQueue[sessionIndex % Math.max(activeQueue.length, 1)] || null;
+
+  const voicemailPrompt = useMemo(
+    () => (currentCard ? buildVoicemailPromptForVocab(currentCard) : null),
+    [currentCard],
+  );
 
   const intervalPreviews = useMemo(() => {
     if (!currentCard) return null;
@@ -55,15 +91,199 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
     };
   }, [currentCard]);
 
-  async function handleSpeak(text: string, mode: 'fast' | 'ai' = 'fast') {
-    if (mode === 'ai') {
+  function stopVoicemailTimers() {
+    if (vmTimerRef.current) {
+      clearInterval(vmTimerRef.current);
+      vmTimerRef.current = null;
+    }
+    if (vmRafRef.current !== null) {
+      cancelAnimationFrame(vmRafRef.current);
+      vmRafRef.current = null;
+    }
+    if (vmAudioCtxRef.current) {
+      void vmAudioCtxRef.current.close().catch(() => {});
+      vmAudioCtxRef.current = null;
+    }
+    setVmLevel(0);
+  }
+
+  function resetVoicemailState() {
+    if (vmRecorderRef.current && vmRecorderRef.current.state !== 'inactive') {
+      vmRecorderRef.current.stop();
+    }
+    stopVoicemailTimers();
+    setVmRecording(false);
+    setVmElapsedSec(0);
+    setVmError(null);
+    setVmReport(null);
+    setVmBlob(null);
+    setVmAudioUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+  }
+
+  useEffect(() => {
+    return () => {
+      stopVoicemailTimers();
+      if (vmRecorderRef.current && vmRecorderRef.current.state !== 'inactive') {
+        vmRecorderRef.current.stop();
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (vmAudioUrl) URL.revokeObjectURL(vmAudioUrl);
+    };
+  }, [vmAudioUrl]);
+
+  // Reset inline edit & delete confirmation whenever the active card changes
+  useEffect(() => {
+    setIsEditingCard(false);
+    setConfirmDeleteCard(false);
+  }, [currentCard?.id]);
+
+  // Automatically pronounce the target word right as it appears (skip typing prompt until revealed)
+  useEffect(() => {
+    if (!autoPronounce || !currentCard || isEditingCard) return;
+    if (mode === 'typing' && !revealed) return;
+    const speakKey = `${currentCard.id}:${currentCard.term}:${mode}:${mode === 'typing' ? revealed : 'front'}`;
+    if (lastAutoSpokenKeyRef.current === speakKey) return;
+    lastAutoSpokenKeyRef.current = speakKey;
+
+    const timer = window.setTimeout(() => {
+      void handleSpeak(currentCard.term, 'fast');
+    }, 120);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoPronounce, currentCard?.id, currentCard?.term, mode, revealed, isEditingCard]);
+
+  async function handleStartVoicemailRecording() {
+    setVmError(null);
+    setVmReport(null);
+    setVmBlob(null);
+    setVmAudioUrl((prev) => {
+      if (prev) URL.revokeObjectURL(prev);
+      return null;
+    });
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setVmError(
+        'Trình duyệt chưa hỗ trợ micro trực tiếp. Bạn vẫn có thể luyện nói thành tiếng theo gợi ý phía trên rồi lật thẻ.',
+      );
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      vmChunksRef.current = [];
+
+      // Live mic level bar using Web Audio AnalyserNode
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) {
+        const ctx = new AudioCtx();
+        vmAudioCtxRef.current = ctx;
+        const source = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        source.connect(analyser);
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        const sampleLevel = () => {
+          analyser.getByteFrequencyData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) sum += buf[i];
+          const avg = sum / Math.max(1, buf.length);
+          setVmLevel(Math.min(100, Math.round((avg / 110) * 100)));
+          vmRafRef.current = requestAnimationFrame(sampleLevel);
+        };
+        vmRafRef.current = requestAnimationFrame(sampleLevel);
+      }
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) vmChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        stopVoicemailTimers();
+        const blob = new Blob(vmChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        setVmBlob(blob);
+        setVmAudioUrl(URL.createObjectURL(blob));
+        setVmRecording(false);
+        setRevealed(true);
+      };
+
+      vmRecorderRef.current = recorder;
+      recorder.start();
+      setVmRecording(true);
+      setVmElapsedSec(0);
+      vmTimerRef.current = setInterval(() => {
+        setVmElapsedSec((sec) => {
+          const next = sec + 1;
+          if (next >= 30 && vmRecorderRef.current?.state !== 'inactive') {
+            vmRecorderRef.current?.stop();
+          }
+          return next;
+        });
+      }, 1000);
+    } catch {
+      stopVoicemailTimers();
+      setVmError(
+        'Chưa được cấp quyền micro. Bạn có thể cấp quyền để ghi âm voicemail hoặc tự nói nhẩm rồi xem đáp án.',
+      );
+    }
+  }
+
+  function handleStopVoicemailRecording() {
+    if (vmRecorderRef.current && vmRecorderRef.current.state !== 'inactive') {
+      vmRecorderRef.current.stop();
+    } else {
+      stopVoicemailTimers();
+      setVmRecording(false);
+    }
+  }
+
+  async function handleCheckVoicemailWithAi() {
+    if (!vmBlob || !currentCard || vmChecking) return;
+    setVmChecking(true);
+    setVmError(null);
+    try {
+      const reader = new FileReader();
+      const base64: string = await new Promise((resolve, reject) => {
+        reader.onloadend = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error('Không đọc được file ghi âm.'));
+        reader.readAsDataURL(vmBlob);
+      });
+      const report = await scoreShadowingAttempt({
+        targetText: currentCard.exampleEn || currentCard.term,
+        audioBase64: base64,
+        mimeType: vmBlob.type || 'audio/webm',
+      });
+      setVmReport(report);
+    } catch (err) {
+      setVmError(
+        err instanceof Error
+          ? err.message
+          : 'Không thể chấm điểm AI lúc này. Bạn vẫn có thể tự nghe lại bản ghi âm phía trên.',
+      );
+    } finally {
+      setVmChecking(false);
+    }
+  }
+
+  async function handleSpeak(text: string, speakMode: 'fast' | 'ai' = 'fast') {
+    if (speakMode === 'ai') {
       setAiLoading(true);
     } else {
       setSpeaking(true);
     }
     try {
       await playEnglishSpeech(text, {
-        mode,
+        mode: speakMode,
         voice: 'Kore',
         onFirstAudio: () => setAiLoading(false),
       });
@@ -89,9 +309,27 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
     setRevealed(false);
     setTypedInput('');
     setTypingChecked('idle');
+    setIsEditingCard(false);
+    setConfirmDeleteCard(false);
+    resetVoicemailState();
     if (practiceAllOverride) {
       setSessionIndex((idx) => idx + 1);
     } else {
+      setSessionIndex(0);
+    }
+  }
+
+  function handleConfirmDeleteCard() {
+    if (!currentCard) return;
+    const idToDelete = currentCard.id;
+    setRevealed(false);
+    setTypedInput('');
+    setTypingChecked('idle');
+    setIsEditingCard(false);
+    setConfirmDeleteCard(false);
+    resetVoicemailState();
+    onDeleteVocab(idToDelete);
+    if (!practiceAllOverride) {
       setSessionIndex(0);
     }
   }
@@ -129,6 +367,7 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
                 setMode('flashcard');
                 setRevealed(false);
                 setTypingChecked('idle');
+                resetVoicemailState();
               }}
               className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 mode === 'flashcard'
@@ -146,6 +385,7 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
                 setMode('typing');
                 setRevealed(false);
                 setTypingChecked('idle');
+                resetVoicemailState();
               }}
               className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 mode === 'typing'
@@ -154,6 +394,24 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
               }`}
             >
               Gõ gợi nhớ chủ động
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'voicemail'}
+              onClick={() => {
+                setMode('voicemail');
+                setRevealed(false);
+                setTypingChecked('idle');
+                resetVoicemailState();
+              }}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                mode === 'voicemail'
+                  ? 'bg-white text-slate-950 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-950'
+              }`}
+            >
+              Nhắn thoại (Voicemail)
             </button>
           </div>
         </div>
@@ -212,11 +470,12 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
 
           {/* Primary Review Card */}
           <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-8 space-y-6">
-            <div className="flex items-center justify-between text-xs text-slate-500">
+            {/* Top Row: Stage metadata on left, Audio controls grouped on right */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
               <span>
                 {SRS_LEVEL_LABELS[currentCard.srsLevel]?.title || 'Cấp 1'} · {currentCard.partOfSpeech}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <button
                   type="button"
                   onClick={() => handleSpeak(currentCard.term, 'fast')}
@@ -224,7 +483,7 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-sky-700 bg-sky-50 hover:bg-sky-100 rounded-md transition-colors whitespace-nowrap"
                 >
                   <Volume2 className="w-3.5 h-3.5" />
-                  {speaking ? 'Đang phát...' : 'Nghe phát âm'}
+                  {speaking ? 'Đang phát...' : 'Nghe'}
                 </button>
                 <button
                   type="button"
@@ -239,10 +498,41 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
                   ) : (
                     <Sparkles className="w-3 h-3" />
                   )}
-                  Nghe AI
+                  AI
+                </button>
+                <span aria-hidden="true" className="w-px h-4 bg-slate-200 mx-0.5" />
+                <button
+                  type="button"
+                  onClick={() => setAutoPronounce((prev) => !prev)}
+                  title={
+                    autoPronounce
+                      ? 'Đang bật tự động phát âm khi hiện từ mới'
+                      : 'Đã tắt tự động phát âm'
+                  }
+                  aria-pressed={autoPronounce}
+                  className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                    autoPronounce
+                      ? 'text-emerald-700 hover:bg-emerald-50'
+                      : 'text-slate-400 hover:text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  {autoPronounce ? (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5" />
+                  )}
+                  Tự đọc
                 </button>
               </div>
             </div>
+
+            {isEditingCard && (
+              <VocabEditForm
+                item={currentCard}
+                onSave={onUpdateVocab}
+                onCancel={() => setIsEditingCard(false)}
+              />
+            )}
 
             {mode === 'flashcard' ? (
               <div className="py-4 text-center space-y-2">
@@ -251,7 +541,7 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
                 </h2>
                 <p className="font-mono text-sm text-slate-500">{currentCard.ipa}</p>
               </div>
-            ) : (
+            ) : mode === 'typing' ? (
               <form onSubmit={handleCheckTyping} className="space-y-4 py-2">
                 <div className="text-center space-y-1.5">
                   <p className="text-xs text-slate-500">Nghĩa tiếng Việt</p>
@@ -297,7 +587,134 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
                   </p>
                 )}
               </form>
-            )}
+            ) : voicemailPrompt ? (
+              <div className="space-y-5 py-1">
+                <div className="space-y-1.5 text-center">
+                  <p className="text-xs font-medium text-sky-700">
+                    {voicemailPrompt.contextLabelVi} · Gửi {voicemailPrompt.recipientVi}
+                  </p>
+                  <h2 className="font-display text-3xl font-bold text-slate-950">
+                    {currentCard.term}
+                  </h2>
+                  <p className="font-mono text-xs text-slate-500">{currentCard.ipa}</p>
+                </div>
+
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-2.5 text-sm">
+                  <p className="text-slate-800 leading-relaxed">
+                    {voicemailPrompt.scenarioVi}
+                  </p>
+                  <p className="text-xs text-slate-600">
+                    {voicemailPrompt.targetHintVi}
+                  </p>
+                  <div className="pt-2 border-t border-slate-200 flex flex-wrap items-start justify-between gap-2 text-xs">
+                    <div className="space-y-1 text-slate-700">
+                      <p>
+                        <span className="font-medium text-slate-500">Mở đầu:</span>{' '}
+                        "{voicemailPrompt.starterEn}"
+                      </p>
+                      <p>
+                        <span className="font-medium text-slate-500">Kết câu:</span>{' '}
+                        "{voicemailPrompt.closingEn}"
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleSpeak(
+                          `${voicemailPrompt.starterEn} ${voicemailPrompt.closingEn}`,
+                          'fast',
+                        )
+                      }
+                      className="inline-flex items-center gap-1 font-medium text-sky-700 hover:underline whitespace-nowrap shrink-0"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      Nghe gợi ý
+                    </button>
+                  </div>
+                </div>
+
+                {/* Voicemail Recorder Controls */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="flex items-center gap-3">
+                    {vmRecording ? (
+                      <button
+                        type="button"
+                        onClick={handleStopVoicemailRecording}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <Square className="w-3.5 h-3.5" />
+                        Dừng ghi âm
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleStartVoicemailRecording()}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 rounded-lg transition-colors whitespace-nowrap"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        {vmAudioUrl ? 'Ghi lại tin nhắn' : 'Bắt đầu ghi voicemail'}
+                      </button>
+                    )}
+
+                    <span className="font-mono text-xs text-slate-600 tabular-nums">
+                      0:{String(vmElapsedSec).padStart(2, '0')} / 0:30
+                    </span>
+                  </div>
+
+                  {vmRecording && (
+                    <div
+                      className="flex-1 max-w-[180px] h-2 bg-slate-200 rounded-full overflow-hidden"
+                      aria-label="Mức âm lượng micro"
+                    >
+                      <div
+                        className="h-full bg-rose-500 transition-all duration-75"
+                        style={{ width: `${Math.max(8, vmLevel)}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {vmAudioUrl && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                    <audio controls src={vmAudioUrl} className="h-9 flex-1 min-w-[200px]" />
+                    <button
+                      type="button"
+                      disabled={vmChecking}
+                      onClick={() => void handleCheckVoicemailWithAi()}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-slate-700 border border-slate-200 hover:border-sky-300 hover:text-sky-700 hover:bg-sky-50 rounded-lg transition-colors whitespace-nowrap disabled:opacity-60"
+                    >
+                      {vmChecking ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-600" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
+                      Nhận xét AI
+                    </button>
+                  </div>
+                )}
+
+                {vmReport && (
+                  <div className="p-3 bg-sky-50 border border-sky-200 rounded-lg space-y-1 text-xs text-slate-800">
+                    <p className="font-semibold text-sky-900">
+                      Bản ghi bạn đã nói:{' '}
+                      <span className="font-normal">"{vmReport.transcript || 'Chưa nhận diện rõ lời thoại'}"</span>
+                    </p>
+                    {vmReport.coachingTipVi && (
+                      <p className="text-slate-700">{vmReport.coachingTipVi}</p>
+                    )}
+                    {vmReport.endingSoundAlerts.length > 0 && (
+                      <p className="text-amber-800">
+                        Lưu ý âm cuối: {vmReport.endingSoundAlerts[0]}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {vmError && (
+                  <p className="text-xs text-amber-800">{vmError}</p>
+                )}
+              </div>
+            ) : null}
 
             {/* Reveal Button OR Full Answer Details */}
             {!revealed ? (
@@ -399,6 +816,61 @@ export const SrsReviewView: React.FC<SrsReviewViewProps> = ({
                 )}
               </div>
             )}
+
+            {/* Quiet Card Management Footer: Edit & Delete cleanly separated from audio & grading */}
+            <div className="pt-4 border-t border-slate-100 flex items-center justify-between gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteCard(false);
+                  setIsEditingCard((prev) => !prev);
+                }}
+                aria-label={`Chỉnh sửa từ ${currentCard.term}`}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap ${
+                  isEditingCard
+                    ? 'text-sky-800 bg-sky-50'
+                    : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                }`}
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                {isEditingCard ? 'Đóng khung sửa' : 'Sửa từ'}
+              </button>
+
+              {confirmDeleteCard ? (
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-rose-200 bg-rose-50">
+                  <span className="font-medium text-rose-800 whitespace-nowrap">
+                    Xóa từ này?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleConfirmDeleteCard}
+                    className="px-2 py-0.5 font-semibold text-white bg-rose-600 hover:bg-rose-700 rounded transition-colors whitespace-nowrap"
+                  >
+                    Xóa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteCard(false)}
+                    className="px-1.5 py-0.5 font-medium text-slate-600 hover:text-slate-900 whitespace-nowrap"
+                  >
+                    Hủy
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsEditingCard(false);
+                    setConfirmDeleteCard(true);
+                  }}
+                  aria-label={`Xóa từ ${currentCard.term}`}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md font-medium text-slate-400 hover:text-rose-700 hover:bg-rose-50 transition-colors whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Xóa từ
+                </button>
+              )}
+            </div>
           </div>
         </section>
       )}

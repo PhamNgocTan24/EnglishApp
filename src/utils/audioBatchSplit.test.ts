@@ -187,4 +187,46 @@ describe('audioBatchSplit DSP helpers', () => {
       assert.ok(seg.byteLength > 0);
     }
   });
+
+  it('splits a 10-line shadowing batch PCM cleanly into 10 accurately aligned clips', () => {
+    const sampleRate = 24000;
+    const lines = [
+      'Morning Maya! Did you get a chance to review our sprint roadmap?',
+      'Yes, I went through it right after coffee.',
+      'Awesome, we really need to prioritize the mobile onboarding flow first.',
+      'Totally agree, users drop off right before the verification screen.',
+      'Let us delegate the copy updates to Linh today.',
+      'Good call! Should we also schedule a quick check-in with the QA team?',
+      'Definitely, maybe around three o clock after the design sync.',
+      'Works for me, I will send out the calendar invite now.',
+      'Thanks Maya, this is going to save us hours next week.',
+      'Anytime Alex, let us make this release super smooth!',
+    ];
+    // Synthetic speech durations roughly proportional to each sentence's spoken weight
+    const targetSpeechMs = [1800, 1200, 2000, 1900, 1400, 2100, 1850, 1500, 1650, 1450];
+    const segments: Array<{ type: 'speech' | 'silence'; durationMs: number }> = [
+      { type: 'silence', durationMs: 140 },
+    ];
+    for (let i = 0; i < targetSpeechMs.length; i++) {
+      segments.push({ type: 'speech', durationMs: targetSpeechMs[i] });
+      if (i < targetSpeechMs.length - 1) {
+        segments.push({ type: 'silence', durationMs: 420 });
+      }
+    }
+    segments.push({ type: 'silence', durationMs: 140 });
+
+    const pcm = buildMockBatchPcm(segments, sampleRate);
+    const clips = splitBatchPcmIntoLines(pcm, lines, sampleRate);
+    assert.equal(clips.length, 10);
+
+    for (let i = 0; i < 10; i++) {
+      const actualMs = ((clips[i].byteLength / 2) / sampleRate) * 1000;
+      const expectedMs = targetSpeechMs[i];
+      // Allow +/- 550ms for safety padding & turn pause midpoint inclusion
+      assert.ok(
+        actualMs >= expectedMs - 250 && actualMs <= expectedMs + 650,
+        `Line ${i + 1} duration mismatch: actual=${actualMs.toFixed(0)}ms expected~${expectedMs}ms`,
+      );
+    }
+  });
 });

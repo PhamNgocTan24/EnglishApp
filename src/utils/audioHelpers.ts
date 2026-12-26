@@ -9,6 +9,23 @@ export interface VoiceLike {
 }
 
 /**
+ * Strips leading speaker labels (e.g. "Alex:", "**Maya:**", "Speaker 1:", "[Alex]")
+ * so TTS engines never read character names aloud before a dialogue turn.
+ */
+export function stripLeadingSpeakerLabel(text: string): string {
+  return text
+    .trim()
+    .replace(
+      /^\*{1,2}\s*(?:alex|maya|sam|speaker\s*\d*|host\s*\d*)\s*[:\-–—]?\s*\*{1,2}\s*[:\-–—]?\s*/i,
+      '',
+    )
+    .replace(/^\[\s*(?:alex|maya|sam|speaker\s*\d*|host\s*\d*)\s*\]\s*[:\-–—]?\s*/i, '')
+    .replace(/^(?:alex|maya|sam|speaker\s*\d+|host\s*\d*)\s*[:\-–—]\s*/i, '')
+    .replace(/^(?:a|b)\s*:\s*/i, '')
+    .trim();
+}
+
+/**
  * Deterministic normalized cache key shared across L1 Hot RAM, L2 IndexedDB,
  * L3 Server Warm Cache, and Shadowing cached-line counters.
  */
@@ -17,8 +34,8 @@ export function buildTtsCacheKey(
   voice: TtsVoiceName,
   text: string,
 ): string {
-  const cleanText = text.trim().toLowerCase().replace(/\s+/g, ' ');
-  return `${accent}::${voice}::${cleanText}`;
+  const cleanText = stripLeadingSpeakerLabel(text).toLowerCase().replace(/\s+/g, ' ');
+  return `v3::${accent}::${voice}::${cleanText}`;
 }
 
 /**

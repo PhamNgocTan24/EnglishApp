@@ -5,14 +5,26 @@ import {
   pcm16LeToFloat32,
   rankBrowserVoices,
   splitAlignedInt16Pcm,
+  stripLeadingSpeakerLabel,
 } from './audioHelpers.ts';
+
+test('stripLeadingSpeakerLabel removes speaker prefixes without altering normal sentences', () => {
+  assert.equal(stripLeadingSpeakerLabel('Alex: Hey Maya, how are you?'), 'Hey Maya, how are you?');
+  assert.equal(stripLeadingSpeakerLabel('**Maya:** Let us jump right in.'), 'Let us jump right in.');
+  assert.equal(stripLeadingSpeakerLabel('Maya — Wait a second!'), 'Wait a second!');
+  assert.equal(stripLeadingSpeakerLabel('[Alex] Let us grab coffee.'), 'Let us grab coffee.');
+  assert.equal(stripLeadingSpeakerLabel('Speaker 1: Check this out.'), 'Check this out.');
+  assert.equal(stripLeadingSpeakerLabel('Alex told me the deadline moved.'), 'Alex told me the deadline moved.');
+  assert.equal(stripLeadingSpeakerLabel('A: Sounds great!'), 'Sounds great!');
+});
 
 test('buildTtsCacheKey normalizes whitespace and casing while preserving accent and voice', () => {
   const k1 = buildTtsCacheKey('en-US', 'Kore', '  Let us   collaborate!  ');
-  const k2 = buildTtsCacheKey('en-US', 'Kore', 'let us collaborate!');
+  const k2 = buildTtsCacheKey('en-US', 'Kore', 'Alex: let us collaborate!');
   const k3 = buildTtsCacheKey('en-GB', 'Kore', 'let us collaborate!');
   const k4 = buildTtsCacheKey('en-US', 'Puck', 'let us collaborate!');
 
+  assert.ok(k1.startsWith('v3::'));
   assert.equal(k1, k2);
   assert.notEqual(k1, k3);
   assert.notEqual(k1, k4);

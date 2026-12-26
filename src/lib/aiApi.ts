@@ -228,6 +228,18 @@ export function fetchTtsDialogue(payload: {
   return postJson('/api/ai/tts-dialogue', payload);
 }
 
+export function groupVocabByThemeWithAi(payload: {
+  vocab: Array<{ id: string; term: string; meaningVi?: string }>;
+  targetCount: number;
+  preferredTopic?: string;
+}): Promise<{
+  themeLabelVi: string;
+  selectedIds: string[];
+  reasonVi: string;
+}> {
+  return postJson('/api/ai/group-vocab-by-theme', payload);
+}
+
 export function scoreShadowingAttempt(payload: {
   targetText: string;
   audioBase64?: string;

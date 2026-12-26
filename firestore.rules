@@ -156,10 +156,10 @@ service cloud.firestore {
         && data.grammarNotes.size() <= 8
         && (data.grammarNotes.size() == 0 || (data.grammarNotes[0] is string && data.grammarNotes[0].size() <= 300))
         && data.targetTerms is list
-        && data.targetTerms.size() <= 25
+        && data.targetTerms.size() <= 30
         && (data.targetTerms.size() == 0 || (data.targetTerms[0] is string && data.targetTerms[0].size() <= 120))
         && data.dialogueLines is list
-        && data.dialogueLines.size() <= 24
+        && data.dialogueLines.size() <= 32
         && (data.dialogueLines.size() == 0 || data.dialogueLines[0] is map)
         && data.status is string
         && data.status.size() <= 16

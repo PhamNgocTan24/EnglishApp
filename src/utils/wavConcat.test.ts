@@ -3,28 +3,56 @@ import assert from 'node:assert/strict';
 import {
   buildWavFromPcm,
   chunkDialogueForTts,
+  clampWordCountForPreset,
   concatenateWavBuffers,
   parseWavBuffer,
+  resolveDurationPresetForWordCount,
   resolvePodcastPreset,
+  resolveTargetLinesForWordCount,
 } from './wavConcat.ts';
 
-test('resolvePodcastPreset maps 1m, 3m, and 5m within Firestore 24-line and 15-word caps', () => {
+test('resolvePodcastPreset maps 1m, 3m, and 5m+ with linked word-count ranges', () => {
   assert.equal(resolvePodcastPreset('1m').targetLines, 8);
   assert.equal(resolvePodcastPreset('1m').targetVocabCount, 6);
+  assert.equal(resolvePodcastPreset('1m').minVocabCount, 3);
+  assert.equal(resolvePodcastPreset('1m').maxVocabCount, 8);
   assert.equal(resolvePodcastPreset('3m').targetLines, 16);
-  assert.equal(resolvePodcastPreset('3m').targetVocabCount, 10);
+  assert.equal(resolvePodcastPreset('3m').targetVocabCount, 15);
+  assert.equal(resolvePodcastPreset('3m').minVocabCount, 9);
+  assert.equal(resolvePodcastPreset('3m').maxVocabCount, 15);
   assert.equal(resolvePodcastPreset('5m').targetLines, 24);
-  assert.equal(resolvePodcastPreset('5m').targetVocabCount, 15);
+  assert.equal(resolvePodcastPreset('5m').minVocabCount, 16);
+  assert.equal(resolvePodcastPreset('5m').maxVocabCount, 30);
   assert.equal(resolvePodcastPreset('unknown').preset, '1m');
+
+  assert.equal(resolveDurationPresetForWordCount(5), '1m');
+  assert.equal(resolveDurationPresetForWordCount(15), '3m');
+  assert.equal(resolveDurationPresetForWordCount(25), '5m');
+  assert.equal(clampWordCountForPreset(20, '1m'), 8);
+  assert.equal(clampWordCountForPreset(4, '3m'), 9);
+  assert.equal(clampWordCountForPreset(10, '5m'), 16);
+  assert.equal(resolveTargetLinesForWordCount('5m', 28), 30);
 });
 
-test('chunkDialogueForTts splits 24-turn 5-minute podcast into 4 segments of 6 turns', () => {
-  const lines = Array.from({ length: 24 }, (_, i) => ({ id: i + 1 }));
-  const segments = chunkDialogueForTts(lines, 6);
-  assert.equal(segments.length, 4);
+test('chunkDialogueForTts defaults to 10-turn segments (1 call for 1m, 2 for 3m, 3 for 5m+)', () => {
+  const shortLines = Array.from({ length: 10 }, (_, i) => ({ id: i + 1 }));
+  assert.deepEqual(
+    chunkDialogueForTts(shortLines).map((s) => s.length),
+    [10],
+  );
+
+  const medLines = Array.from({ length: 16 }, (_, i) => ({ id: i + 1 }));
+  assert.deepEqual(
+    chunkDialogueForTts(medLines).map((s) => s.length),
+    [10, 6],
+  );
+
+  const longLines = Array.from({ length: 30 }, (_, i) => ({ id: i + 1 }));
+  const segments = chunkDialogueForTts(longLines);
+  assert.equal(segments.length, 3);
   assert.deepEqual(
     segments.map((s) => s.length),
-    [6, 6, 6, 6],
+    [10, 10, 10],
   );
 });
 

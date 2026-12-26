@@ -1,9 +1,19 @@
 import type { EnglishAccent, TtsVoiceName } from '../utils/audioHelpers';
 
-const DB_NAME = 'boardlingo_tts_cache_v1';
+const DB_NAME = 'boardlingo_tts_cache_v2';
+const LEGACY_DB_NAME = 'boardlingo_tts_cache_v1';
 const STORE_NAME = 'tts_clips';
 const DB_VERSION = 1;
 const MAX_CACHED_CLIPS = 250;
+
+// Clean up legacy v1 TTS clip store so previously sliced audio with speaker names is never replayed
+if (typeof indexedDB !== 'undefined') {
+  try {
+    indexedDB.deleteDatabase(LEGACY_DB_NAME);
+  } catch {
+    // Ignore storage cleanup errors
+  }
+}
 
 export interface StoredTtsClip {
   key: string;

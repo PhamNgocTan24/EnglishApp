@@ -154,65 +154,67 @@ export async function loadCloudWorkspace(
   const vocabPath = `users/${uid}/vocab`;
   const lessonsPath = `users/${uid}/lessons`;
 
-  let vocab: VocabItem[] = [];
-  let lessons: StudyLesson[] = [];
+  const fetchVocab = async (): Promise<VocabItem[]> => {
+    try {
+      const vq = query(collection(db, vocabPath), where('userId', '==', uid), limit(300));
+      const vsnap = await getDocs(vq);
+      return vsnap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: docSnap.id,
+          userId: uid,
+          lessonId: String(d.lessonId || 'manual'),
+          term: String(d.term || ''),
+          ipa: String(d.ipa || ''),
+          partOfSpeech: String(d.partOfSpeech || 'word'),
+          meaningVi: String(d.meaningVi || ''),
+          exampleEn: String(d.exampleEn || ''),
+          exampleVi: String(d.exampleVi || ''),
+          collocations: Array.isArray(d.collocations) ? d.collocations.slice(0, 6) : [],
+          pronunciationTip: String(d.pronunciationTip || ''),
+          srsLevel: Number(d.srsLevel || 1),
+          easeFactor: Number(d.easeFactor || 2.5),
+          intervalMinutes: Number(d.intervalMinutes || 10),
+          nextReviewAt: Number(d.nextReviewAt || Date.now()),
+          reviewCount: Number(d.reviewCount || 0),
+          source: (d.source || 'whiteboard') as VocabItem['source'],
+          createdAtMs: d.createdAt?.toMillis?.() ?? Date.now(),
+          updatedAtMs: d.updatedAt?.toMillis?.() ?? Date.now(),
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, vocabPath);
+    }
+  };
 
-  try {
-    const vq = query(collection(db, vocabPath), where('userId', '==', uid), limit(150));
-    const vsnap = await getDocs(vq);
-    vocab = vsnap.docs.map((docSnap) => {
-      const d = docSnap.data();
-      return {
-        id: docSnap.id,
-        userId: uid,
-        lessonId: String(d.lessonId || 'manual'),
-        term: String(d.term || ''),
-        ipa: String(d.ipa || ''),
-        partOfSpeech: String(d.partOfSpeech || 'word'),
-        meaningVi: String(d.meaningVi || ''),
-        exampleEn: String(d.exampleEn || ''),
-        exampleVi: String(d.exampleVi || ''),
-        collocations: Array.isArray(d.collocations) ? d.collocations.slice(0, 6) : [],
-        pronunciationTip: String(d.pronunciationTip || ''),
-        srsLevel: Number(d.srsLevel || 1),
-        easeFactor: Number(d.easeFactor || 2.5),
-        intervalMinutes: Number(d.intervalMinutes || 10),
-        nextReviewAt: Number(d.nextReviewAt || Date.now()),
-        reviewCount: Number(d.reviewCount || 0),
-        source: (d.source || 'whiteboard') as VocabItem['source'],
-        createdAtMs: d.createdAt?.toMillis?.() ?? Date.now(),
-        updatedAtMs: d.updatedAt?.toMillis?.() ?? Date.now(),
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, vocabPath);
-  }
+  const fetchLessons = async (): Promise<StudyLesson[]> => {
+    try {
+      const lq = query(collection(db, lessonsPath), where('userId', '==', uid), limit(60));
+      const lsnap = await getDocs(lq);
+      return lsnap.docs.map((docSnap) => {
+        const d = docSnap.data();
+        return {
+          id: docSnap.id,
+          userId: uid,
+          title: String(d.title || ''),
+          topic: String(d.topic || 'General'),
+          level: (d.level || 'B1') as StudyLesson['level'],
+          sceneKey: (d.sceneKey || 'office') as StudyLesson['sceneKey'],
+          summaryVi: String(d.summaryVi || ''),
+          grammarNotes: Array.isArray(d.grammarNotes) ? d.grammarNotes.slice(0, 8) : [],
+          targetTerms: Array.isArray(d.targetTerms) ? d.targetTerms.slice(0, 30) : [],
+          dialogueLines: Array.isArray(d.dialogueLines) ? d.dialogueLines.slice(0, 32) : [],
+          status: (d.status || 'active') as StudyLesson['status'],
+          createdAtMs: d.createdAt?.toMillis?.() ?? Date.now(),
+          updatedAtMs: d.updatedAt?.toMillis?.() ?? Date.now(),
+        };
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.LIST, lessonsPath);
+    }
+  };
 
-  try {
-    const lq = query(collection(db, lessonsPath), where('userId', '==', uid), limit(50));
-    const lsnap = await getDocs(lq);
-    lessons = lsnap.docs.map((docSnap) => {
-      const d = docSnap.data();
-      return {
-        id: docSnap.id,
-        userId: uid,
-        title: String(d.title || ''),
-        topic: String(d.topic || 'General'),
-        level: (d.level || 'B1') as StudyLesson['level'],
-        sceneKey: (d.sceneKey || 'office') as StudyLesson['sceneKey'],
-        summaryVi: String(d.summaryVi || ''),
-        grammarNotes: Array.isArray(d.grammarNotes) ? d.grammarNotes.slice(0, 8) : [],
-        targetTerms: Array.isArray(d.targetTerms) ? d.targetTerms.slice(0, 25) : [],
-        dialogueLines: Array.isArray(d.dialogueLines) ? d.dialogueLines.slice(0, 24) : [],
-        status: (d.status || 'active') as StudyLesson['status'],
-        createdAtMs: d.createdAt?.toMillis?.() ?? Date.now(),
-        updatedAtMs: d.updatedAt?.toMillis?.() ?? Date.now(),
-      };
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.LIST, lessonsPath);
-  }
-
+  const [vocab, lessons] = await Promise.all([fetchVocab(), fetchLessons()]);
   return { profile, vocab, lessons };
 }
 
@@ -220,9 +222,9 @@ export async function saveVocabItemsToCloud(uid: string, items: VocabItem[]): Pr
   if (items.length === 0) return;
   const vocabPath = `users/${uid}/vocab`;
   try {
-    for (let i = 0; i < items.length; i += 25) {
+    for (let i = 0; i < items.length; i += 100) {
       const batch = writeBatch(db);
-      const chunk = items.slice(i, i + 25);
+      const chunk = items.slice(i, i + 100);
       for (const item of chunk) {
         const safeId = sanitizeId(item.id);
         const ref = doc(db, vocabPath, safeId);
@@ -280,6 +282,43 @@ export async function updateVocabSrsInCloud(
   }
 }
 
+export async function updateVocabDetailsInCloud(
+  uid: string,
+  vocabId: string,
+  details: Pick<
+    VocabItem,
+    | 'term'
+    | 'ipa'
+    | 'partOfSpeech'
+    | 'meaningVi'
+    | 'exampleEn'
+    | 'exampleVi'
+    | 'collocations'
+    | 'pronunciationTip'
+  >,
+): Promise<void> {
+  const safeId = sanitizeId(vocabId);
+  const path = `users/${uid}/vocab/${safeId}`;
+  try {
+    await updateDoc(doc(db, `users/${uid}/vocab`, safeId), {
+      term: clampStr(details.term, 120, 'term'),
+      ipa: clampStr(details.ipa, 120),
+      partOfSpeech: clampStr(details.partOfSpeech, 40, 'word'),
+      meaningVi: clampStr(details.meaningVi, 300, 'Nghĩa tiếng Việt'),
+      exampleEn: clampStr(details.exampleEn, 400),
+      exampleVi: clampStr(details.exampleVi, 400),
+      collocations: (details.collocations || [])
+        .map((c) => clampStr(c, 120))
+        .filter(Boolean)
+        .slice(0, 6),
+      pronunciationTip: clampStr(details.pronunciationTip, 300),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function deleteVocabInCloud(uid: string, vocabId: string): Promise<void> {
   const safeId = sanitizeId(vocabId);
   const path = `users/${uid}/vocab/${safeId}`;
@@ -310,14 +349,24 @@ export async function saveLessonToCloud(uid: string, lesson: StudyLesson): Promi
       targetTerms: (lesson.targetTerms || [])
         .map((t) => clampStr(t, 120))
         .filter(Boolean)
-        .slice(0, 25),
-      dialogueLines: (lesson.dialogueLines || []).slice(0, 24),
+        .slice(0, 30),
+      dialogueLines: (lesson.dialogueLines || []).slice(0, 32),
       status: 'active',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function deleteLessonInCloud(uid: string, lessonId: string): Promise<void> {
+  const safeId = sanitizeId(lessonId);
+  const path = `users/${uid}/lessons/${safeId}`;
+  try {
+    await deleteDoc(doc(db, `users/${uid}/lessons`, safeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
 

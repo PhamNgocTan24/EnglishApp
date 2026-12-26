@@ -203,11 +203,11 @@
         },
         "targetTerms": {
           "type": "array",
-          "description": "Up to 25 target vocabulary terms practiced in this lesson."
+          "description": "Up to 30 target vocabulary terms practiced in this lesson."
         },
         "dialogueLines": {
           "type": "array",
-          "description": "Up to 24 dialogue turns with English/Vietnamese text and timing."
+          "description": "Up to 32 dialogue turns with English/Vietnamese text and timing."
         },
         "status": {
           "type": "string",

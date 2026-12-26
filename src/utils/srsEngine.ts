@@ -165,6 +165,313 @@ export function selectPodcastVocabBySrsPriority(
   };
 }
 
+export interface ThematicPodcastVocabSelection extends PodcastVocabSelection {
+  themeLabelVi: string;
+  sameLessonCount: number;
+  strategy: 'lesson-cluster' | 'keyword-match' | 'srs-fallback';
+}
+
+const THEME_BUCKETS: Array<{ labelVi: string; keywords: string[] }> = [
+  {
+    labelVi: 'Công việc & Họp hành',
+    keywords: [
+      'meeting', 'project', 'deadline', 'team', 'report', 'client', 'manager', 'schedule',
+      'budget', 'task', 'feedback', 'proposal', 'agenda', 'office', 'colleague', 'presentation',
+      'review', 'update', 'launch', 'contract', 'strategy', 'goal', 'priority', 'reschedule',
+      'họp', 'dự án', 'báo cáo', 'đồng nghiệp', 'khách hàng', 'công việc', 'kế hoạch', 'hạn chót',
+      'lịch', 'quản lý', 'ưu tiên', 'góp ý', 'đề xuất', 'mục tiêu', 'hợp đồng', 'thuyết trình',
+    ],
+  },
+  {
+    labelVi: 'Du lịch & Di chuyển',
+    keywords: [
+      'flight', 'airport', 'ticket', 'hotel', 'trip', 'travel', 'luggage', 'booking',
+      'itinerary', 'passport', 'delay', 'boarding', 'train', 'taxi', 'map', 'destination',
+      'bay', 'sân bay', 'vé', 'khách sạn', 'du lịch', 'hành lý', 'đặt chỗ', 'lịch trình',
+      'hộ chiếu', 'chuyến', 'di chuyển', 'trễ', 'điểm đến',
+    ],
+  },
+  {
+    labelVi: 'Ăn uống & Đời sống',
+    keywords: [
+      'coffee', 'cafe', 'restaurant', 'food', 'drink', 'order', 'menu', 'taste', 'cook',
+      'dinner', 'lunch', 'breakfast', 'friend', 'weekend', 'relax', 'hobby', 'shopping',
+      'cà phê', 'quán', 'nhà hàng', 'ăn', 'uống', 'gọi món', 'thực đơn', 'bạn bè',
+      'cuối tuần', 'thư giãn', 'mua sắm', 'bữa',
+    ],
+  },
+  {
+    labelVi: 'Giao tiếp & Thương lượng',
+    keywords: [
+      'negotiate', 'agree', 'compromise', 'persuade', 'clarify', 'confirm', 'explain',
+      'apologize', 'suggest', 'recommend', 'discuss', 'ask', 'answer', 'message', 'call',
+      'đàm phán', 'thương lượng', 'đồng ý', 'thỏa thuận', 'thuyết phục', 'làm rõ', 'xác nhận',
+      'giải thích', 'xin lỗi', 'gợi ý', 'thảo luận', 'nhắn', 'gọi điện', 'giao tiếp',
+    ],
+  },
+  {
+    labelVi: 'Tài chính & Kinh doanh',
+    keywords: [
+      'cost', 'price', 'profit', 'revenue', 'salary', 'invoice', 'payment', 'invest',
+      'market', 'sales', 'growth', 'discount', 'refund', 'tax', 'expense', 'deal',
+      'chi phí', 'giá', 'lợi nhuận', 'doanh thu', 'lương', 'hóa đơn', 'thanh toán', 'đầu tư',
+      'thị trường', 'bán hàng', 'tăng trưởng', 'giảm giá', 'hoàn tiền', 'thuế',
+    ],
+  },
+  {
+    labelVi: 'Công nghệ & Học tập',
+    keywords: [
+      'software', 'app', 'feature', 'data', 'bug', 'design', 'user', 'online', 'ai',
+      'study', 'learn', 'practice', 'skill', 'exam', 'vocabulary', 'grammar', 'course',
+      'phần mềm', 'ứng dụng', 'tính năng', 'dữ liệu', 'lỗi', 'thiết kế', 'người dùng',
+      'học', 'luyện', 'kỹ năng', 'thi', 'từ vựng', 'ngữ pháp', 'khóa học',
+    ],
+  },
+];
+
+const STOP_TOKENS = new Set([
+  'the', 'and', 'for', 'with', 'that', 'this', 'from', 'have', 'will', 'your', 'into',
+  'about', 'they', 'their', 'been', 'were', 'also', 'very', 'more', 'some', 'when',
+  'của', 'và', 'cho', 'với', 'một', 'những', 'các', 'trong', 'trên', 'được', 'này',
+  'là', 'có', 'đã', 'đang', 'sẽ', 'không', 'rất', 'từ', 'khi', 'hay', 'hoặc',
+]);
+
+function extractAffinityTokens(text: string): Set<string> {
+  const cleaned = text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
+    .split(/\s+/)
+    .filter((tok) => tok.length >= 3 && !STOP_TOKENS.has(tok));
+  return new Set(cleaned);
+}
+
+function detectBestThemeBucket(text: string): { labelVi: string; score: number } | null {
+  const lower = text.toLowerCase();
+  let best: { labelVi: string; score: number } | null = null;
+  for (const bucket of THEME_BUCKETS) {
+    let score = 0;
+    for (const kw of bucket.keywords) {
+      if (lower.includes(kw)) score += 1;
+    }
+    if (score > 0 && (!best || score > best.score)) {
+      best = { labelVi: bucket.labelVi, score };
+    }
+  }
+  return best;
+}
+
+/**
+ * Selects SRS-weighted vocabulary grouped by shared theme rather than pure random draws.
+ * Priority: same lesson/import cluster first, then semantic/keyword neighbors from other lessons.
+ */
+export function selectPodcastVocabByTheme(
+  items: VocabItem[],
+  targetCount: number,
+  options?: {
+    lessons?: Array<{ id: string; title: string; topic: string }>;
+    clusterOffset?: number;
+    preferredTopic?: string;
+    nowMs?: number;
+  },
+): ThematicPodcastVocabSelection {
+  const safeTarget = Math.max(0, Math.floor(targetCount));
+  if (safeTarget === 0 || items.length === 0) {
+    return {
+      selected: [],
+      dueCount: 0,
+      fillerCount: 0,
+      themeLabelVi: 'Chưa có từ vựng',
+      sameLessonCount: 0,
+      strategy: 'srs-fallback',
+    };
+  }
+
+  const nowMs = options?.nowMs ?? Date.now();
+  const clusterOffset = Math.max(0, Math.floor(options?.clusterOffset ?? 0));
+  const preferredTopic = options?.preferredTopic?.trim().toLowerCase() || '';
+  const lessonMap = new Map((options?.lessons || []).map((l) => [l.id, l]));
+
+  // Deduplicate keeping the most urgent copy of each term
+  const byTerm = new Map<string, VocabItem>();
+  for (const item of items) {
+    const key = item.term.trim().toLowerCase();
+    if (!key) continue;
+    const prev = byTerm.get(key);
+    if (!prev) {
+      byTerm.set(key, item);
+      continue;
+    }
+    const prevDue = prev.nextReviewAt <= nowMs;
+    const currDue = item.nextReviewAt <= nowMs;
+    if ((currDue && !prevDue) || (currDue === prevDue && item.srsLevel < prev.srsLevel)) {
+      byTerm.set(key, item);
+    }
+  }
+
+  const uniqueItems = Array.from(byTerm.values());
+  const itemText = (it: VocabItem) => {
+    const lesson = lessonMap.get(it.lessonId);
+    return `${it.term} ${it.meaningVi} ${it.exampleEn} ${it.collocations.join(' ')} ${lesson?.topic || ''} ${lesson?.title || ''}`;
+  };
+
+  const urgencyScore = (it: VocabItem) => {
+    const dueBonus = it.nextReviewAt <= nowMs ? 12 : 0;
+    const levelBonus = (6 - clamp(Math.round(it.srsLevel || 1), 1, 5)) * 2;
+    return dueBonus + levelBonus;
+  };
+
+  // Optional custom-topic mode: rank directly by topic keyword match + SRS urgency
+  if (preferredTopic) {
+    const topicTokens = extractAffinityTokens(preferredTopic);
+    const ranked = [...uniqueItems]
+      .map((it) => {
+        const txt = itemText(it).toLowerCase();
+        let match = 0;
+        if (txt.includes(preferredTopic)) match += 15;
+        for (const t of topicTokens) {
+          if (txt.includes(t)) match += 6;
+        }
+        return { it, score: match + urgencyScore(it) * 0.25, match };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    const selected = ranked.slice(0, safeTarget).map((r) => r.it);
+    const dueCount = selected.filter((it) => it.nextReviewAt <= nowMs).length;
+    const matchCount = ranked.slice(0, safeTarget).filter((r) => r.match > 0).length;
+    return {
+      selected,
+      dueCount,
+      fillerCount: Math.max(0, selected.length - dueCount),
+      themeLabelVi:
+        matchCount > 0
+          ? `Khớp chủ đề: ${options!.preferredTopic!.trim()} (${matchCount}/${selected.length} từ)`
+          : 'Ưu tiên SRS (chưa thấy từ khớp sát chủ đề)',
+      sameLessonCount: 0,
+      strategy: matchCount > 0 ? 'keyword-match' : 'srs-fallback',
+    };
+  }
+
+  // Group into lesson clusters (excluding loose singletons only if bigger clusters exist)
+  const clusterMap = new Map<string, VocabItem[]>();
+  for (const it of uniqueItems) {
+    const bucketKey = it.lessonId || 'manual';
+    const list = clusterMap.get(bucketKey) || [];
+    list.push(it);
+    clusterMap.set(bucketKey, list);
+  }
+
+  // Also add semantic theme-bucket virtual clusters so cross-lesson words form coherent sets
+  interface CandidateCluster {
+    key: string;
+    labelVi: string;
+    items: VocabItem[];
+    isLessonCluster: boolean;
+    rankScore: number;
+  }
+
+  const candidateClusters: CandidateCluster[] = [];
+
+  for (const [lessonId, list] of clusterMap.entries()) {
+    if (list.length < 2 && uniqueItems.length >= 4) continue;
+    const lessonInfo = lessonMap.get(lessonId);
+    const dueInCluster = list.filter((it) => it.nextReviewAt <= nowMs).length;
+    const combinedText = list.map(itemText).join(' ');
+    const detected = detectBestThemeBucket(combinedText);
+    const labelVi = lessonInfo?.topic
+      ? `Cùng bài: ${lessonInfo.topic}`
+      : lessonInfo?.title
+        ? `Cùng bài: ${lessonInfo.title}`
+        : detected?.labelVi
+          ? `Chủ đề: ${detected.labelVi}`
+          : 'Cùng đợt nạp từ';
+    const avgUrgency =
+      list.reduce((sum, it) => sum + urgencyScore(it), 0) / Math.max(1, list.length);
+    candidateClusters.push({
+      key: `lesson:${lessonId}`,
+      labelVi,
+      items: list,
+      isLessonCluster: true,
+      rankScore: dueInCluster * 4 + avgUrgency + Math.min(list.length, safeTarget) * 1.6,
+    });
+  }
+
+  for (const bucket of THEME_BUCKETS) {
+    const matched = uniqueItems.filter((it) => {
+      const txt = itemText(it).toLowerCase();
+      return bucket.keywords.some((kw) => txt.includes(kw));
+    });
+    if (matched.length >= 3) {
+      const dueInBucket = matched.filter((it) => it.nextReviewAt <= nowMs).length;
+      const avgUrgency =
+        matched.reduce((sum, it) => sum + urgencyScore(it), 0) / Math.max(1, matched.length);
+      candidateClusters.push({
+        key: `theme:${bucket.labelVi}`,
+        labelVi: `Chủ đề: ${bucket.labelVi}`,
+        items: matched,
+        isLessonCluster: false,
+        rankScore: dueInBucket * 3.5 + avgUrgency + Math.min(matched.length, safeTarget) * 1.4,
+      });
+    }
+  }
+
+  if (candidateClusters.length === 0) {
+    const fallback = selectPodcastVocabBySrsPriority(uniqueItems, safeTarget, nowMs);
+    return {
+      ...fallback,
+      themeLabelVi: 'Ưu tiên SRS gần nhất',
+      sameLessonCount: 0,
+      strategy: 'srs-fallback',
+    };
+  }
+
+  candidateClusters.sort((a, b) => b.rankScore - a.rankScore);
+  const chosenCluster = candidateClusters[clusterOffset % candidateClusters.length];
+
+  const primarySorted = [...chosenCluster.items].sort(
+    (a, b) => urgencyScore(b) - urgencyScore(a),
+  );
+  const picked = primarySorted.slice(0, safeTarget);
+  const pickedIds = new Set(picked.map((it) => it.id));
+  const sameLessonCount = chosenCluster.isLessonCluster ? picked.length : 0;
+
+  if (picked.length < safeTarget) {
+    const seedText = picked.map(itemText).join(' ');
+    const seedTokens = extractAffinityTokens(seedText);
+    const seedBucket = detectBestThemeBucket(seedText);
+
+    const remaining = uniqueItems
+      .filter((it) => !pickedIds.has(it.id))
+      .map((it) => {
+        const itTokens = extractAffinityTokens(itemText(it));
+        let overlap = 0;
+        for (const tok of itTokens) {
+          if (seedTokens.has(tok)) overlap += 3;
+        }
+        const itBucket = detectBestThemeBucket(itemText(it));
+        if (seedBucket && itBucket && seedBucket.labelVi === itBucket.labelVi) {
+          overlap += 5;
+        }
+        return { it, score: overlap + urgencyScore(it) * 0.35 };
+      })
+      .sort((a, b) => b.score - a.score);
+
+    for (const candidate of remaining) {
+      if (picked.length >= safeTarget) break;
+      picked.push(candidate.it);
+    }
+  }
+
+  const dueCount = picked.filter((it) => it.nextReviewAt <= nowMs).length;
+  return {
+    selected: picked,
+    dueCount,
+    fillerCount: Math.max(0, picked.length - dueCount),
+    themeLabelVi: chosenCluster.labelVi,
+    sameLessonCount,
+    strategy: chosenCluster.isLessonCluster ? 'lesson-cluster' : 'keyword-match',
+  };
+}
+
 export function getMemoryDistribution(items: VocabItem[]): Array<{ level: number; count: number; percent: number }> {
   const counts = [0, 0, 0, 0, 0];
   for (const item of items) {
